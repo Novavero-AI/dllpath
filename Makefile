@@ -13,7 +13,8 @@ EXEEXT ?= .exe
 endif
 
 WARNINGS = -std=c99 -pedantic -Wall -Wextra -Wshadow -Wstrict-prototypes \
-           -Wmissing-prototypes -Wcast-qual -Wwrite-strings -Wvla
+           -Wmissing-prototypes -Wcast-qual -Wwrite-strings -Wvla \
+           -Wconversion -Wsign-conversion
 ifeq ($(WERROR),1)
 WARNINGS += -Werror
 endif
