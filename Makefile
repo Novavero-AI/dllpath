@@ -34,9 +34,10 @@ test-dllpath$(EXEEXT): tests/test.c tests/fixture.c tests/fixture.h $(LIB_SRC) $
 check: test-dllpath$(EXEEXT)
 	./test-dllpath$(EXEEXT)
 
-# libFuzzer, with clang.
+# libFuzzer, with clang.  Undefined behaviour aborts, so libFuzzer reports it
+# as a crash instead of printing it and going on.
 fuzz_parse: fuzz/fuzz_parse.c src/pe.c src/pe.h
-	clang -g -O1 -fsanitize=fuzzer,address,undefined $(WARNINGS) -o $@ fuzz/fuzz_parse.c src/pe.c
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all $(WARNINGS) -o $@ fuzz/fuzz_parse.c src/pe.c
 
 fuzz/corpus: test-dllpath$(EXEEXT)
 	mkdir -p fuzz/corpus
