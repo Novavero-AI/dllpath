@@ -1,0 +1,127 @@
+name: CI
+
+# A change reaches main through a pull request, which this workflow checks,
+# and the merge queue, which runs it again on the queued result. CI passed,
+# the last job, is the one check main's ruleset requires.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint the workflows
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            | tar xz actionlint
+          ./actionlint -color
+
+  linux:
+    name: Linux (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: ${{ matrix.cc }} --version
+      - name: Build, every warning an error
+        run: make CC=${{ matrix.cc }} WERROR=1
+      - name: Test
+        run: make CC=${{ matrix.cc }} WERROR=1 check
+
+  sanitizers:
+    name: Sanitizers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: clang --version
+      - name: Test under AddressSanitizer and UndefinedBehaviorSanitizer
+        run: >-
+          make CC=clang WERROR=1
+          CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          LDFLAGS="-fsanitize=address,undefined"
+          check
+
+  # The MINGW64 environment links against msvcrt, the C runtime of the
+  # programs nova-pkgs builds with dllpath.
+  windows:
+    name: Windows (MinGW)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: MINGW64
+          update: false
+          install: make mingw-w64-x86_64-gcc
+      - name: The compiler
+        run: gcc --version
+      - name: Build, every warning an error
+        run: make WERROR=1
+      - name: Test
+        run: make WERROR=1 check
+
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # How long each run fuzzes the parser, which catches a regression a
+      # change brings in; longer runs are for a dedicated session.
+      FUZZ_SECONDS: "60"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: clang --version
+      - name: Build the fuzz target and its corpus
+        run: make fuzz
+      - name: Fuzz the parser
+        run: ./fuzz_parse -max_total_time="$FUZZ_SECONDS" fuzz/corpus
+
+  ci-passed:
+    name: CI passed
+    needs: [actionlint, linux, sanitizers, windows, fuzz]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$NEEDS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"'
+          if ! printf '%s' "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null; then
+            echo "::error::a job CI passed needs did not succeed"
+            exit 1
+          fi
