@@ -105,7 +105,8 @@ test_parse (void)
   CHECK (find (&img, "KERNEL32.dll") != NULL);
   CHECK (find (&img, "delayed.dll") != NULL
          && find (&img, "delayed.dll")->kind == DLLPATH_DELAYED);
-  CHECK (find (&img, "mylib.dll")->kind == DLLPATH_STATIC);
+  CHECK (find (&img, "mylib.dll") != NULL
+         && find (&img, "mylib.dll")->kind == DLLPATH_STATIC);
   dllpath_free (&img);
   free (data);
 }
@@ -123,7 +124,7 @@ test_replace (int pe32, const char *name, const char *path)
   current_test = pe32 ? "replace, PE32" : "replace, PE32+";
   fx.pe32 = pe32;
   data = fixture_build (&fx, &size);
-  before = malloc (size);
+  before = xmalloc (size);
   memcpy (before, data, size);
   CHECK (dllpath_parse (&img, data, size, err) == 0);
   CHECK (dllpath_replace (&img, name, path, err) == 1);
@@ -335,7 +336,7 @@ expect_refusal (struct fixture *fx, const char *name, const char *path,
   size_t size;
 
   data = fixture_build (fx, &size);
-  before = malloc (size);
+  before = xmalloc (size);
   memcpy (before, data, size);
   CHECK (dllpath_parse (&img, data, size, err) == 0);
   CHECK (dllpath_replace (&img, name, path, err) == -1);
@@ -516,18 +517,38 @@ write_bytes (const char *path, const unsigned char *data, size_t size)
   return fclose (f);
 }
 
+/* Open the scratch file PATH to write and read back, or end the test run:
+   none of the command line's output could be checked without it.  */
+static FILE *
+open_scratch (const char *path)
+{
+  FILE *f = fopen (path, "w+b");
+
+  if (!f)
+    {
+      fprintf (stderr, "cannot open %s\n", path);
+      exit (EXIT_FAILURE);
+    }
+  return f;
+}
+
 /* Run the command line with ARGV, and return its exit status with its
    output in OUT.  */
 static int
 run (int argc, const char **argv, char *out, size_t out_size)
 {
-  FILE *o = fopen ("t-out.txt", "w+b"), *e = fopen ("t-err.txt", "w+b");
-  size_t n;
+  FILE *o = open_scratch ("t-out.txt"), *e = open_scratch ("t-err.txt");
+  size_t n = 0;
   int rc;
 
   rc = dllpath_cli (argc, argv, o, e);
-  rewind (o);
-  n = fread (out, 1, out_size - 1, o);
+  if (fseek (o, 0, SEEK_SET) != 0)
+    {
+      fprintf (stderr, "FAIL %s: cannot rewind the output\n", current_test);
+      failures++;
+    }
+  else
+    n = fread (out, 1, out_size - 1, o);
   out[n] = 0;
   fclose (o);
   fclose (e);
@@ -584,7 +605,7 @@ test_cli (void)
   CHECK (run (6, revert, out, sizeof out) == 0);
   {
     FILE *f = fopen ("t-cli.exe", "rb");
-    unsigned char *back = malloc (size + 1);
+    unsigned char *back = xmalloc (size + 1);
 
     CHECK (f && fread (back, 1, size + 1, f) == size);
     CHECK (memcmp (back, data, size) == 0);
@@ -617,7 +638,7 @@ test_mutations (void)
 
   current_test = "mutations";
   pristine = fixture_build (&fx, &size);
-  data = malloc (size);
+  data = xmalloc (size);
   for (round = 0; round < 20000; round++)
     {
       struct dllpath_image img;
