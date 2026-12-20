@@ -185,7 +185,7 @@ dllpath_cli (int argc, const char *const *argv, FILE *out, FILE *err)
   const char *file = NULL;
   int i, n_pairs = 0, listing = 0, rc;
 
-  pairs = malloc ((size_t) (argc > 0 ? argc : 1) * sizeof *pairs);
+  pairs = calloc ((size_t) (argc > 0 ? argc : 1), sizeof *pairs);
   if (!pairs)
     {
       fprintf (err, "dllpath: out of memory\n");
