@@ -1,0 +1,717 @@
+/* dllpath's tests: the parser and the writer on images fixture.c builds,
+   the command line on files, and the parser on images mutated at random.
+
+   SPDX-License-Identifier: Apache-2.0 */
+
+#include "../src/cli.h"
+#include "../src/pe.h"
+#include "fixture.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+static const char *current_test;
+
+#define CHECK(cond)                                                          \
+  do                                                                         \
+    {                                                                        \
+      if (!(cond))                                                           \
+        {                                                                    \
+          fprintf (stderr, "FAIL %s, line %d: %s\n", current_test, __LINE__, \
+                   #cond);                                                   \
+          failures++;                                                        \
+        }                                                                    \
+    }                                                                        \
+  while (0)
+
+static const char *const two_statics[] = { "mylib.dll", "KERNEL32.dll" };
+static const char *const one_delayed[] = { "delayed.dll" };
+
+#define LIB_PATH "C:\\nix\\store\\0123456789abcdfghijklmnpqrsvwxyz-mylib\\bin\\mylib.dll"
+#define DELAYED_PATH "C:\\nix\\store\\0123456789abcdfghijklmnpqrsvwxyz-dl\\bin\\delayed.dll"
+
+static struct fixture
+standard (void)
+{
+  struct fixture fx;
+
+  memset (&fx, 0, sizeof fx);
+  fx.statics = two_statics;
+  fx.n_statics = 2;
+  fx.delayed = one_delayed;
+  fx.n_delayed = 1;
+  fx.with_section = 1;
+  fx.checksum = 1;
+  return fx;
+}
+
+static const struct dllpath_import *
+find (const struct dllpath_image *img, const char *original)
+{
+  size_t i;
+
+  for (i = 0; i < img->n_imports; i++)
+    if (img->imports[i].original
+        && strcmp (img->imports[i].original, original) == 0)
+      return &img->imports[i];
+  return NULL;
+}
+
+/* Whether A and B differ only inside the slot at SLOT_OFF and the checksum
+   field.  */
+static int
+differs_only_in (const unsigned char *a, const unsigned char *b, size_t size,
+                 size_t slot_off, size_t slot_size, size_t checksum_off)
+{
+  size_t i;
+
+  for (i = 0; i < size; i++)
+    {
+      if (i >= slot_off && i < slot_off + slot_size)
+        continue;
+      if (i >= checksum_off && i < checksum_off + 4)
+        continue;
+      if (a[i] != b[i])
+        return 0;
+    }
+  return 1;
+}
+
+static uint32_t
+read32 (const unsigned char *p)
+{
+  return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16)
+         | ((uint32_t) p[3] << 24);
+}
+
+static void
+test_parse (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size;
+
+  current_test = "parse";
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (img.has_section);
+  CHECK (img.slot_size == 301);
+  CHECK (img.n_imports == 3);
+  CHECK (find (&img, "mylib.dll") != NULL);
+  CHECK (find (&img, "KERNEL32.dll") != NULL);
+  CHECK (find (&img, "delayed.dll") != NULL
+         && find (&img, "delayed.dll")->kind == DLLPATH_DELAYED);
+  CHECK (find (&img, "mylib.dll")->kind == DLLPATH_STATIC);
+  dllpath_free (&img);
+  free (data);
+}
+
+static void
+test_replace (int pe32, const char *name, const char *path)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  const struct dllpath_import *imp;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data, *before;
+  size_t size, i;
+
+  current_test = pe32 ? "replace, PE32" : "replace, PE32+";
+  fx.pe32 = pe32;
+  data = fixture_build (&fx, &size);
+  before = malloc (size);
+  memcpy (before, data, size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_replace (&img, name, path, err) == 1);
+  dllpath_finish (&img);
+  imp = find (&img, name);
+  CHECK (imp != NULL);
+  if (imp)
+    {
+      const char *now = dllpath_current (&img, imp);
+
+      CHECK (strlen (now) == strlen (path));
+      for (i = 0; i < strlen (path); i++)
+        CHECK (now[i] == (path[i] == '/' ? '\\' : path[i]));
+      for (i = strlen (path); i < img.slot_size; i++)
+        CHECK (data[imp->name_off + i] == 0);
+      CHECK (differs_only_in (before, data, size, imp->name_off,
+                              img.slot_size, img.checksum_off));
+    }
+  CHECK (read32 (data + img.checksum_off)
+         == dllpath_checksum (data, size, img.checksum_off));
+  CHECK (read32 (data + img.checksum_off)
+         != read32 (before + img.checksum_off));
+  dllpath_free (&img);
+
+  /* The rewritten file parses again, and remembers the name.  */
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (find (&img, name) != NULL);
+  dllpath_free (&img);
+  free (before);
+  free (data);
+}
+
+static void
+test_rewrite (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *once, *twice, *shorter;
+  size_t size;
+
+  current_test = "rewrite";
+  once = fixture_build (&fx, &size);
+  twice = fixture_build (&fx, &size);
+  shorter = fixture_build (&fx, &size);
+
+  /* Writing a path twice gives the bytes writing it once gives.  */
+  CHECK (dllpath_parse (&img, once, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (dllpath_parse (&img, twice, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (dllpath_parse (&img, twice, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (memcmp (once, twice, size) == 0);
+
+  /* A long path, then a short one, gives what the short one alone does.  */
+  CHECK (dllpath_parse (&img, once, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", "C:\\s\\mylib.dll", err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (dllpath_parse (&img, shorter, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", "C:\\s\\mylib.dll", err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (memcmp (once, shorter, size) == 0);
+
+  free (once);
+  free (twice);
+  free (shorter);
+}
+
+/* Each form of absolute path dllpath writes as it is given, slashes turned
+   to backslashes, the \\?\ prefix kept.  */
+static void
+test_path_forms (void)
+{
+  static const char *const forms[][2] = {
+    { "C:\\x\\mylib.dll", "C:\\x\\mylib.dll" },
+    { "D:/x/MYLIB.DLL", "D:\\x\\MYLIB.DLL" },
+    { "\\\\?\\C:\\x\\mylib.dll", "\\\\?\\C:\\x\\mylib.dll" },
+  };
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size, i;
+
+  current_test = "path forms";
+  for (i = 0; i < sizeof forms / sizeof forms[0]; i++)
+    {
+      const struct dllpath_import *imp;
+
+      data = fixture_build (&fx, &size);
+      CHECK (dllpath_parse (&img, data, size, err) == 0);
+      CHECK (dllpath_replace (&img, "mylib.dll", forms[i][0], err) == 1);
+      dllpath_finish (&img);
+      dllpath_free (&img);
+      /* It parses again, with the path in the slot.  */
+      CHECK (dllpath_parse (&img, data, size, err) == 0);
+      imp = find (&img, "mylib.dll");
+      CHECK (imp && strcmp (dllpath_current (&img, imp), forms[i][1]) == 0);
+      dllpath_free (&img);
+      free (data);
+    }
+}
+
+/* Reverting gives back the bytes the linker wrote, whatever was written
+   before and however the name is spelled.  */
+static void
+test_revert (void)
+{
+  static const char *const paths[] = { LIB_PATH, "C:\\s\\mylib.dll",
+                                       "\\\\?\\C:\\s\\mylib.dll" };
+  static const char *const spellings[] = { "mylib.dll", "MYLIB.DLL" };
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *pristine, *data;
+  size_t size, p, s;
+
+  current_test = "revert";
+  pristine = fixture_build (&fx, &size);
+  for (p = 0; p < sizeof paths / sizeof paths[0]; p++)
+    for (s = 0; s < sizeof spellings / sizeof spellings[0]; s++)
+      {
+        data = fixture_build (&fx, &size);
+        CHECK (dllpath_parse (&img, data, size, err) == 0);
+        CHECK (dllpath_replace (&img, "mylib.dll", paths[p], err) == 1);
+        CHECK (dllpath_replace (&img, "delayed.dll", DELAYED_PATH, err) == 1);
+        dllpath_finish (&img);
+        dllpath_free (&img);
+        CHECK (memcmp (data, pristine, size) != 0);
+
+        CHECK (dllpath_parse (&img, data, size, err) == 0);
+        CHECK (dllpath_revert (&img, spellings[s], err) == 1);
+        /* One reverted, one not: not yet the linked file.  */
+        dllpath_finish (&img);
+        CHECK (memcmp (data, pristine, size) != 0);
+        CHECK (dllpath_revert (&img, "delayed.dll", err) == 1);
+        dllpath_finish (&img);
+        dllpath_free (&img);
+        CHECK (memcmp (data, pristine, size) == 0);
+        free (data);
+      }
+
+  /* Reverting a file never written changes nothing.  */
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_revert (&img, "mylib.dll", err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (memcmp (data, pristine, size) == 0);
+  free (data);
+  free (pristine);
+}
+
+/* dllpath_revert refuses NAME with a message holding WANT.  */
+static void
+expect_revert_refusal (struct fixture *fx, const char *name,
+                       const char *want)
+{
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size;
+
+  data = fixture_build (fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_revert (&img, name, err) == -1);
+  if (!strstr (err, want))
+    {
+      fprintf (stderr, "FAIL %s: wanted \"%s\" in \"%s\"\n", current_test,
+               want, err);
+      failures++;
+    }
+  dllpath_free (&img);
+  free (data);
+}
+
+static void
+test_revert_refusals (void)
+{
+  struct fixture fx = standard ();
+
+  current_test = "revert refusals";
+  expect_revert_refusal (&fx, "absent.dll", "imports no DLL named absent.dll");
+  fx.is_signed = 1;
+  expect_revert_refusal (&fx, "mylib.dll", "the file is signed");
+  fx = standard ();
+  fx.with_section = 0;
+  expect_revert_refusal (&fx, "mylib.dll", "has no .dllpath section");
+}
+
+/* dllpath_replace refuses PATH for NAME with a message holding WANT, and
+   changes nothing.  */
+static void
+expect_refusal (struct fixture *fx, const char *name, const char *path,
+                const char *want)
+{
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data, *before;
+  size_t size;
+
+  data = fixture_build (fx, &size);
+  before = malloc (size);
+  memcpy (before, data, size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_replace (&img, name, path, err) == -1);
+  if (!strstr (err, want))
+    {
+      fprintf (stderr, "FAIL %s: wanted \"%s\" in \"%s\"\n", current_test,
+               want, err);
+      failures++;
+    }
+  CHECK (memcmp (data, before, size) == 0);
+  dllpath_free (&img);
+  free (before);
+  free (data);
+}
+
+static void
+test_refusals (void)
+{
+  struct fixture fx = standard ();
+  char long_path[400];
+  size_t i;
+
+  current_test = "refusals";
+  /* Every path Windows would resolve against the current directory or
+     drive, and so not where the program is: relative, rooted on the
+     current drive, relative to a drive's current directory.  A bare name
+     is no path either: --revert writes that.  */
+  {
+    static const char *const relative[] = {
+      "", "mylib.dll", "lib\\mylib.dll", "..\\deps/v1/mylib.dll",
+      ".\\mylib.dll", "\\nix\\store\\x-mylib\\bin\\mylib.dll",
+      "C:mylib.dll", "\\\\?\\lib\\mylib.dll", "\\\\server\\share\\mylib.dll"
+    };
+
+    for (i = 0; i < sizeof relative / sizeof relative[0]; i++)
+      expect_refusal (&fx, "mylib.dll", relative[i],
+                      "not an absolute path with a drive letter");
+  }
+  expect_refusal (&fx, "mylib.dll", "C:\\nix\\store\\x\\other.dll",
+                  "does not end in mylib.dll");
+  expect_refusal (&fx, "mylib.dll", "C:\\a:b\\mylib.dll",
+                  "Windows does not allow");
+  expect_refusal (&fx, "mylib.dll", "C:\\nix\\st?re\\mylib.dll",
+                  "Windows does not allow");
+  expect_refusal (&fx, "absent.dll", "C:\\x\\absent.dll",
+                  "imports no DLL named absent.dll");
+
+  /* A path that does not fit its slot.  */
+  fx.slot_size = 64;
+  current_test = "refusals, slot";
+  expect_refusal (&fx, "mylib.dll", LIB_PATH, "does not fit its slot of 64");
+
+  /* A path past the loader's limit, in a slot it would fit.  */
+  fx.slot_size = 400;
+  strcpy (long_path, "C:\\");
+  for (i = strlen (long_path); i < 300; i++)
+    long_path[i] = 'x';
+  strcpy (long_path + i, "\\mylib.dll");
+  current_test = "refusals, limit";
+  expect_refusal (&fx, "mylib.dll", long_path, "past the loader's limit");
+
+  /* A signed file.  */
+  fx = standard ();
+  fx.is_signed = 1;
+  current_test = "refusals, signed";
+  expect_refusal (&fx, "mylib.dll", LIB_PATH, "the file is signed");
+
+  /* A file linked without the section.  */
+  fx = standard ();
+  fx.with_section = 0;
+  current_test = "refusals, no section";
+  expect_refusal (&fx, "mylib.dll", LIB_PATH, "has no .dllpath section");
+}
+
+static void
+test_no_section (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size, i;
+
+  current_test = "no section";
+  fx.with_section = 0;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (!img.has_section);
+  CHECK (img.n_imports == 3);
+  for (i = 0; i < img.n_imports; i++)
+    CHECK (!img.imports[i].slotted);
+  dllpath_free (&img);
+  free (data);
+}
+
+static void
+test_checksum_kept_zero (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size;
+
+  current_test = "checksum kept zero";
+  fx.checksum = 0;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+  dllpath_finish (&img);
+  CHECK (read32 (data + img.checksum_off) == 0);
+  dllpath_free (&img);
+  free (data);
+}
+
+static void
+expect_parse_error (enum fixture_fault fault, const char *want)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size;
+
+  fx.fault = fault;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == -1);
+  if (!strstr (err, want))
+    {
+      fprintf (stderr, "FAIL %s, fault %d: wanted \"%s\" in \"%s\"\n",
+               current_test, (int) fault, want, err);
+      failures++;
+    }
+  free (data);
+}
+
+static void
+test_faults (void)
+{
+  current_test = "faults";
+  expect_parse_error (FAULT_SLOT_RVA, "but the descriptor names");
+  expect_parse_error (FAULT_DESC_RVA, "which the static import table does "
+                      "not have");
+  expect_parse_error (FAULT_VERSION_2, "format version 2");
+  expect_parse_error (FAULT_NAME_MISMATCH, "linked as other.dll");
+  expect_parse_error (FAULT_MISSING_ENTRY, "has no slot");
+  expect_parse_error (FAULT_DUPLICATE_ENTRY, "twice");
+  expect_parse_error (FAULT_UNTERMINATED, "no name that ends inside it");
+  expect_parse_error (FAULT_SLOT_PAST_END, "does not fit in its section");
+}
+
+static void
+test_not_pe (void)
+{
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char junk[256];
+
+  current_test = "not PE";
+  memset (junk, 0x41, sizeof junk);
+  CHECK (dllpath_parse (&img, junk, sizeof junk, err) == -1);
+  CHECK (strstr (err, "no MZ header") != NULL);
+  CHECK (dllpath_parse (&img, junk, 0, err) == -1);
+}
+
+static int
+write_bytes (const char *path, const unsigned char *data, size_t size)
+{
+  FILE *f = fopen (path, "wb");
+
+  if (!f)
+    return -1;
+  if (fwrite (data, 1, size, f) != size)
+    {
+      fclose (f);
+      return -1;
+    }
+  return fclose (f);
+}
+
+/* Run the command line with ARGV, and return its exit status with its
+   output in OUT.  */
+static int
+run (int argc, const char **argv, char *out, size_t out_size)
+{
+  FILE *o = fopen ("t-out.txt", "w+b"), *e = fopen ("t-err.txt", "w+b");
+  size_t n;
+  int rc;
+
+  rc = dllpath_cli (argc, argv, o, e);
+  rewind (o);
+  n = fread (out, 1, out_size - 1, o);
+  out[n] = 0;
+  fclose (o);
+  fclose (e);
+  remove ("t-out.txt");
+  remove ("t-err.txt");
+  return rc;
+}
+
+static void
+test_cli (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *data;
+  size_t size;
+  char out[4096];
+  const char *list[] = { "dllpath", "--list", "t-cli.exe" };
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            "--replace", "delayed.dll", DELAYED_PATH,
+                            "t-cli.exe" };
+  const char *revert[] = { "dllpath", "--revert", "mylib.dll",
+                           "--revert", "delayed.dll", "t-cli.exe" };
+  const char *bare[] = { "dllpath", "--replace", "mylib.dll", "mylib.dll",
+                         "t-cli.exe" };
+  const char *none[] = { "dllpath", "t-cli.exe" };
+  const char *both[] = { "dllpath", "--list", "--replace", "a.dll",
+                         "C:\\a.dll", "t-cli.exe" };
+  const char *dangling[] = { "dllpath", "--replace", "a.dll" };
+  const char *dangling_revert[] = { "dllpath", "--revert" };
+  const char *missing[] = { "dllpath", "--list", "t-absent.exe" };
+
+  current_test = "command line";
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-cli.exe", data, size) == 0);
+
+  CHECK (run (3, list, out, sizeof out) == 0);
+  CHECK (strcmp (out, "section\t3\t301\n"
+                      "static\tslot\tmylib.dll\tmylib.dll\n"
+                      "static\tslot\tKERNEL32.dll\tKERNEL32.dll\n"
+                      "delayed\tslot\tdelayed.dll\tdelayed.dll\n")
+         == 0);
+
+  CHECK (run (8, replace, out, sizeof out) == 0);
+  CHECK (run (3, list, out, sizeof out) == 0);
+  CHECK (strcmp (out, "section\t3\t301\n"
+                      "static\tslot\tmylib.dll\t" LIB_PATH "\n"
+                      "static\tslot\tKERNEL32.dll\tKERNEL32.dll\n"
+                      "delayed\tslot\tdelayed.dll\t" DELAYED_PATH "\n")
+         == 0);
+
+  /* A bare name is no path: --revert undoes.  */
+  CHECK (run (5, bare, out, sizeof out) == 1);
+
+  /* Revert, on the command line: the file is again the bytes it was.  */
+  CHECK (run (6, revert, out, sizeof out) == 0);
+  {
+    FILE *f = fopen ("t-cli.exe", "rb");
+    unsigned char *back = malloc (size + 1);
+
+    CHECK (f && fread (back, 1, size + 1, f) == size);
+    CHECK (memcmp (back, data, size) == 0);
+    if (f)
+      fclose (f);
+    free (back);
+  }
+
+  CHECK (run (2, none, out, sizeof out) == 2);
+  CHECK (run (6, both, out, sizeof out) == 2);
+  CHECK (run (3, dangling, out, sizeof out) == 2);
+  CHECK (run (2, dangling_revert, out, sizeof out) == 2);
+  CHECK (run (3, missing, out, sizeof out) == 1);
+
+  remove ("t-cli.exe");
+  free (data);
+}
+
+/* Mutate images at random and parse and rewrite each: nothing may read or
+   write outside the image.  Run under a sanitizer, this catches what the
+   fuzz job would find first.  */
+static void
+test_mutations (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *pristine, *data;
+  uint32_t state = 12345;
+  size_t size;
+  int round;
+
+  current_test = "mutations";
+  pristine = fixture_build (&fx, &size);
+  data = malloc (size);
+  for (round = 0; round < 20000; round++)
+    {
+      struct dllpath_image img;
+      char err[DLLPATH_ERROR_SIZE];
+      int flips, f;
+
+      memcpy (data, pristine, size);
+      state = state * 1103515245u + 12345u;
+      flips = 1 + (int) ((state >> 16) % 8);
+      for (f = 0; f < flips; f++)
+        {
+          size_t at;
+
+          state = state * 1103515245u + 12345u;
+          /* Most flips land in the headers and the tables, where they
+             matter.  */
+          at = (state >> 8) % (round % 2 ? size : 0x800);
+          state = state * 1103515245u + 12345u;
+          data[at] = (unsigned char) (state >> 16);
+        }
+      if (dllpath_parse (&img, data, size, err) == 0)
+        {
+          dllpath_replace (&img, "mylib.dll", LIB_PATH, err);
+          dllpath_finish (&img);
+          dllpath_free (&img);
+        }
+    }
+  free (data);
+  free (pristine);
+}
+
+/* Write the fixtures into DIR, as the fuzz job's seed corpus.  */
+static int
+write_corpus (const char *dir)
+{
+  static const char *const names[] = { "pe32plus", "pe32", "no-section",
+                                       "signed", "no-delayed" };
+  size_t i;
+
+  for (i = 0; i < sizeof names / sizeof names[0]; i++)
+    {
+      struct fixture fx = standard ();
+      char path[1024];
+      unsigned char *data;
+      size_t size;
+      int rc;
+
+      fx.pe32 = i == 1;
+      fx.with_section = i != 2;
+      fx.is_signed = i == 3;
+      if (i == 4)
+        fx.n_delayed = 0;
+      data = fixture_build (&fx, &size);
+      snprintf (path, sizeof path, "%s/%s.exe", dir, names[i]);
+      rc = write_bytes (path, data, size);
+      free (data);
+      if (rc != 0)
+        {
+          fprintf (stderr, "cannot write %s\n", path);
+          return 1;
+        }
+    }
+  return 0;
+}
+
+int
+main (int argc, char **argv)
+{
+  if (argc == 3 && strcmp (argv[1], "--corpus") == 0)
+    return write_corpus (argv[2]);
+
+  test_parse ();
+  test_replace (0, "mylib.dll", LIB_PATH);
+  test_replace (1, "mylib.dll", LIB_PATH);
+  test_replace (0, "delayed.dll", DELAYED_PATH);
+  test_replace (0, "KERNEL32.dll",
+                "C:/Windows/System32/KERNEL32.dll");
+  test_rewrite ();
+  test_path_forms ();
+  test_revert ();
+  test_revert_refusals ();
+  test_refusals ();
+  test_no_section ();
+  test_checksum_kept_zero ();
+  test_faults ();
+  test_not_pe ();
+  test_cli ();
+  test_mutations ();
+
+  if (failures)
+    {
+      fprintf (stderr, "%d check(s) failed\n", failures);
+      return 1;
+    }
+  printf ("all tests passed\n");
+  return 0;
+}
