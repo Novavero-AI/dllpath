@@ -44,16 +44,22 @@ struct parser
   char *err;
 };
 
-static int
-fail (char *err, const char *fmt, ...)
+/* Write a printf-style message into ERR.  */
+static void
+report_failure (char *err, const char *fmt, ...)
 {
   va_list ap;
 
   va_start (ap, fmt);
   vsnprintf (err, DLLPATH_ERROR_SIZE, fmt, ap);
   va_end (ap);
-  return -1;
 }
+
+/* Report a failure and evaluate to -1.  A macro, so that every
+   `return fail (...)` visibly returns -1: Clang's static analyzer does not
+   take a variadic function's return value as known, and would treat a failed
+   parse as one that may have succeeded.  */
+#define fail(...) (report_failure (__VA_ARGS__), -1)
 
 static uint16_t
 get16 (const unsigned char *p)
@@ -599,7 +605,7 @@ int
 dllpath_replace (struct dllpath_image *img, const char *name,
                  const char *path, char *err)
 {
-  char buf[MAX_SLOT_SIZE + 1];
+  char buf[MAX_SLOT_SIZE + 1] = { 0 };
   size_t len, i;
   int count;
 
