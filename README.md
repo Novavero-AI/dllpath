@@ -30,6 +30,52 @@ linked, and dllpath fills it in afterwards.
 
 A file linked without the section is left as it is.
 
+
+## Usage
+
+```console
+> dllpath --list hello.exe
+section	3	301
+static	slot	hello.dll	hello.dll
+static	slot	KERNEL32.dll	KERNEL32.dll
+delayed	slot	extra.dll	extra.dll
+> dllpath --replace hello.dll 'C:\nix\store\...-hello\bin\hello.dll' hello.exe
+```
+
+`--list` prints the section's format version and slot size, or `section none`
+for a file linked without one, then one line per import: its kind (`static`
+or `delayed`), whether it has a slot (`slot` or `none`), the name it was
+linked as, and the name it holds now, separated by tabs.
+
+`--replace NAME PATH`, repeatable, writes PATH into the slot of each import
+linked as NAME. PATH must be absolute with a drive letter (optionally with
+the `\\?\` prefix), end in NAME, fit the slot and stay within the loader's
+limit; slashes are written as backslashes. dllpath refuses a relative path,
+and one rooted on the current drive (`\nix\store\...`): Windows resolves
+those against the current directory or drive of the process, not the
+directory of the program, so the DLL a program loaded would depend on where
+it was started from.
+
+`--revert NAME`, repeatable, writes back the name the import was linked
+with, in the linker's spelling, undoing any path, and the checksum is
+updated. Once every import is reverted, the file is byte for byte what the
+linker wrote. `--replace` and `--revert` may be mixed in one call.
+
+```console
+> dllpath --revert hello.dll hello.exe
+```
+
+dllpath refuses the whole file, changing nothing, if any `--replace` or
+`--revert` cannot be done, and refuses a signed file: sign after dllpath.
+[FORMAT.md](FORMAT.md) describes the section and what dllpath checks before
+it writes.
+
+## Building
+
+`make`, `make check` and `make install PREFIX=...` with any C99 compiler;
+set `EXEEXT=.exe` for Windows where the environment does not set
+`OS=Windows_NT`. `make fuzz` builds a libFuzzer target with clang.
+
 ## Credits
 
 dllpath is built on [fixPath](https://github.com/nixcloud/fixPath) by
