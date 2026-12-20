@@ -5,6 +5,7 @@
 #include "fixture.h"
 #include "../src/pe.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +20,32 @@ struct area
   unsigned char *p;
   size_t used;
 };
+
+void *
+xmalloc (size_t size)
+{
+  void *p = malloc (size);
+
+  if (!p)
+    {
+      fputs ("out of memory\n", stderr);
+      abort ();
+    }
+  return p;
+}
+
+void *
+xcalloc (size_t count, size_t size)
+{
+  void *p = calloc (count, size);
+
+  if (!p)
+    {
+      fputs ("out of memory\n", stderr);
+      abort ();
+    }
+  return p;
+}
 
 static void
 put16 (unsigned char *p, uint32_t v)
@@ -72,8 +99,8 @@ fixture_build (const struct fixture *fx, size_t *size)
   uint32_t slot_size = fx->slot_size ? fx->slot_size : 301;
   size_t ptr_size = fx->pe32 ? 4 : 8;
   size_t n = fx->n_statics + fx->n_delayed;
-  uint32_t *slot_rva = calloc (n + 1, sizeof *slot_rva);
-  uint32_t *desc_rva = calloc (n + 1, sizeof *desc_rva);
+  uint32_t *slot_rva = xcalloc (n + 1, sizeof *slot_rva);
+  uint32_t *desc_rva = xcalloc (n + 1, sizeof *desc_rva);
   struct area idata, sect;
   unsigned char *file, *opt;
   size_t desc_off = 0, ddesc_off = 0, last_name_end = 0, k;
@@ -83,9 +110,9 @@ fixture_build (const struct fixture *fx, size_t *size)
   size_t opt_size = fx->pe32 ? 96 + 16 * 8 : 112 + 16 * 8;
   size_t pe = 0x80, sec;
 
-  idata.p = calloc (1, IDATA_CAPACITY);
+  idata.p = xcalloc (1, IDATA_CAPACITY);
   idata.used = 0;
-  sect.p = calloc (1, IDATA_CAPACITY);
+  sect.p = xcalloc (1, IDATA_CAPACITY);
   sect.used = 0;
 
   if (fx->n_statics)
@@ -195,7 +222,7 @@ fixture_build (const struct fixture *fx, size_t *size)
   if (fx->is_signed)
     file_size += 16;
 
-  file = calloc (1, file_size);
+  file = xcalloc (1, file_size);
   memcpy (file, "MZ", 2);
   put32 (file + 0x3c, (uint32_t) pe);
   memcpy (file + pe, "PE\0\0", 4);

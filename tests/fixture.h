@@ -40,4 +40,9 @@ struct fixture
 /* The image, which the caller frees, and its size in *SIZE.  */
 unsigned char *fixture_build (const struct fixture *fx, size_t *size);
 
+/* malloc and calloc for the tests: an allocation that fails aborts, so no
+   test dereferences NULL.  SIZE and COUNT are not zero.  */
+void *xmalloc (size_t size);
+void *xcalloc (size_t count, size_t size);
+
 #endif
