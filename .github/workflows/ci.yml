@@ -26,14 +26,18 @@ jobs:
     timeout-minutes: 5
     env:
       ACTIONLINT_VERSION: "1.7.12"
+      # The SHA-256 of that release's linux_amd64 archive, from the release's
+      # checksums file. Change both together.
+      ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Lint the workflows
         run: |
           set -euo pipefail
-          curl -fsSL \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
-            | tar xz actionlint
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar xzf "${archive}" actionlint
           ./actionlint -color
 
   linux:
@@ -68,6 +72,49 @@ jobs:
           LDFLAGS="-fsanitize=address,undefined"
           check
 
+  # Reads of memory that was never written, which the job above does not
+  # catch.
+  memory:
+    name: MemorySanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: clang --version
+      - name: Test under MemorySanitizer
+        run: >-
+          make CC=clang WERROR=1
+          CFLAGS="-O1 -g -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer"
+          LDFLAGS="-fsanitize=memory"
+          check
+
+  # Each analyzer follows every path through the code without running it.
+  # They are two jobs so that one run shows what both find.
+  analyze-gcc:
+    name: Static analysis (GCC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: gcc --version
+      - name: GCC's analyzer, every finding an error
+        run: make CC=gcc WERROR=1 CFLAGS="-O1 -fanalyzer" all test-dllpath
+
+  analyze-clang:
+    name: Static analysis (clang)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: clang --version
+      - name: Clang's static analyzer, every finding an error
+        run: >-
+          clang -std=c99 --analyze -Xclang -analyzer-werror -Xanalyzer -analyzer-output=text
+          src/pe.c src/cli.c src/main.c tests/test.c tests/fixture.c
+
   # The MINGW64 environment links against msvcrt, the C runtime of the
   # programs nova-pkgs builds with dllpath.
   windows:
@@ -83,13 +130,22 @@ jobs:
         with:
           msystem: MINGW64
           update: false
-          install: make mingw-w64-x86_64-gcc
+          install: make mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
       - name: The compiler
         run: gcc --version
       - name: Build, every warning an error
-        run: make WERROR=1
+        run: make CC=gcc WERROR=1
       - name: Test
-        run: make WERROR=1 check
+        run: make CC=gcc WERROR=1 check
+      - name: The program imports msvcrt
+        run: |
+          imports=$(objdump -p dllpath.exe)
+          if ! grep -i 'DLL Name: msvcrt\.dll' <<< "$imports"; then
+            echo "::error::dllpath.exe does not import msvcrt.dll"
+            exit 1
+          fi
+      - name: The program runs
+        run: ./dllpath.exe --version
 
   fuzz:
     name: Fuzz
@@ -103,14 +159,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The compiler
         run: clang --version
-      - name: Build the fuzz target and its corpus
+      - name: Build the fuzz target and its seed corpus
         run: make fuzz
+      # Restore only: the nightly run saves the corpus, so no pull request
+      # writes a cache entry.
+      - name: Restore the corpus the nightly run kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/kept
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      # libFuzzer writes the inputs that reach new code to the first
+      # directory and only reads the rest.
       - name: Fuzz the parser
-        run: ./fuzz_parse -max_total_time="$FUZZ_SECONDS" fuzz/corpus
+        run: |
+          mkdir -p fuzz/kept fuzz/crashes
+          ./fuzz_parse -max_total_time="$FUZZ_SECONDS" -timeout=25 -artifact_prefix=fuzz/crashes/ fuzz/kept fuzz/corpus
+      - name: Keep what crashed it
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz/crashes/
 
   ci-passed:
     name: CI passed
-    needs: [actionlint, linux, sanitizers, windows, fuzz]
+    needs: [actionlint, linux, sanitizers, memory, analyze-gcc, analyze-clang, windows, fuzz]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

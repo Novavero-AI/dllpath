@@ -1,0 +1,64 @@
+name: Fuzz
+
+# The parser fuzzed for longer than a pull request's minute, every night,
+# from the corpus earlier nights kept, so each run starts where the last one
+# ended. The corpus is merged down to the inputs that reach distinct code
+# before it is kept. What crashed it is kept as an artifact.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz the parser
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FUZZ_SECONDS: "1800"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler
+        run: clang --version
+      - name: Build the fuzz target and its seed corpus
+        run: make fuzz
+      - name: Restore the corpus earlier runs kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/kept
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      # libFuzzer writes the inputs that reach new code to the first
+      # directory and only reads the rest.
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz/kept fuzz/crashes
+          ./fuzz_parse -max_total_time="$FUZZ_SECONDS" -timeout=25 -artifact_prefix=fuzz/crashes/ fuzz/kept fuzz/corpus
+      # The merge writes the inputs that reach distinct code to its first
+      # directory, which replaces the one the cache restores and saves, so
+      # the corpus does not grow with every night.
+      - name: Minimize the corpus
+        run: |
+          mkdir -p fuzz/min
+          ./fuzz_parse -merge=1 fuzz/min fuzz/kept fuzz/corpus
+          rm -rf fuzz/kept
+          mv fuzz/min fuzz/kept
+      - name: Keep the corpus for the next run
+        if: ${{ always() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/kept
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Keep what crashed it
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz/crashes/
