@@ -14,6 +14,14 @@
 #define HEADERS_SIZE 0x400
 #define IDATA_RVA 0x1000
 #define IDATA_CAPACITY 0x10000
+#define SECTION_HEADER_SIZE 40
+
+/* A file offset no fixture reaches.  */
+#define PAST_THE_END 0x7ffffff0u
+
+/* Bytes of raw data the early section of FAULT_SECTIONS_OVERLAP maps: room
+   for a name, not for a slot.  */
+#define EARLY_SIZE 16
 
 struct area
 {
@@ -104,9 +112,10 @@ fixture_build (const struct fixture *fx, size_t *size)
   struct area idata, sect;
   unsigned char *file, *opt;
   size_t desc_off = 0, ddesc_off = 0, last_name_end = 0, k;
-  size_t idata_raw, sect_raw, file_size, cert_off;
+  size_t idata_raw, sect_raw, tail_off, file_size, cert_off;
   uint32_t sect_rva, n_entries_static, n_entries;
-  int n_sections = fx->with_section ? 2 : 1;
+  int overlap = fx->fault == FAULT_SECTIONS_OVERLAP;
+  int n_sections = (fx->with_section ? 2 : 1) + overlap;
   size_t opt_size = fx->pe32 ? 96 + 16 * 8 : 112 + 16 * 8;
   size_t pe = 0x80, sec;
 
@@ -133,6 +142,8 @@ fixture_build (const struct fixture *fx, size_t *size)
       memcpy (idata.p + name_off, name, strlen (name));
       if (fx->fault == FAULT_UNTERMINATED && k == 0)
         memset (idata.p + name_off, 'a', name_size);
+      if (fx->fault == FAULT_PADDING_DIRTY && k == 0)
+        idata.p[name_off + 100] = 'x';
       hint_off = take (&idata, 2 + 8);
       memcpy (idata.p + hint_off + 2, "func", 4);
       ilt_off = take (&idata, 2 * ptr_size);
@@ -147,6 +158,8 @@ fixture_build (const struct fixture *fx, size_t *size)
 
           desc_rva[k] = (uint32_t) (IDATA_RVA + desc_off + 20 * k);
           put32 (d, (uint32_t) (IDATA_RVA + ilt_off));
+          if (fx->fault == FAULT_SLOTS_OVERLAP && k == 1)
+            slot_rva[k] = slot_rva[0] + 2;
           put32 (d + 12, slot_rva[k]);
           put32 (d + 16, (uint32_t) (IDATA_RVA + iat_off));
         }
@@ -176,7 +189,8 @@ fixture_build (const struct fixture *fx, size_t *size)
     n_entries_static--;
   take (&sect, 16);
   put32 (sect.p, fx->fault == FAULT_VERSION_2 ? 2 : DLLPATH_FORMAT_VERSION);
-  put32 (sect.p + 4, slot_size);
+  put32 (sect.p + 4, fx->section_slot_size ? fx->section_slot_size
+                                            : slot_size);
   put32 (sect.p + 8, n_entries_static);
   put32 (sect.p + 12, (uint32_t) fx->n_delayed);
   sect.used = 16;
@@ -209,6 +223,8 @@ fixture_build (const struct fixture *fx, size_t *size)
         continue;
       if (k == 0 && fx->fault == FAULT_NAME_MISMATCH)
         name = "other.dll";
+      if (k == 1 && fx->fault == FAULT_SLOTS_OVERLAP)
+        name = "lib.dll";
       memcpy (sect.p + sect.used, name, strlen (name) + 1);
       sect.used += strlen (name) + 1;
     }
@@ -217,7 +233,8 @@ fixture_build (const struct fixture *fx, size_t *size)
   sect_raw = align (sect.used, FILE_ALIGN);
   sect_rva = (uint32_t) (IDATA_RVA + align (idata.used ? idata.used : 1,
                                             SECTION_ALIGN));
-  file_size = HEADERS_SIZE + idata_raw + (fx->with_section ? sect_raw : 0);
+  tail_off = HEADERS_SIZE + idata_raw + (fx->with_section ? sect_raw : 0);
+  file_size = tail_off + (overlap ? EARLY_SIZE : 0);
   cert_off = file_size;
   if (fx->is_signed)
     file_size += 16;
@@ -264,6 +281,23 @@ fixture_build (const struct fixture *fx, size_t *size)
   }
 
   sec = pe + 24 + opt_size;
+  if (overlap)
+    {
+      /* The first section holding the first slot's first byte maps a copy of
+         the name at the end of the file, where only EARLY_SIZE bytes of room
+         are.  */
+      size_t first_name = slot_rva[0] - IDATA_RVA;
+
+      memcpy (file + sec, ".early", 6);
+      put32 (file + sec + 8, EARLY_SIZE);
+      put32 (file + sec + 12, slot_rva[0]);
+      put32 (file + sec + 16, EARLY_SIZE);
+      put32 (file + sec + 20, (uint32_t) tail_off);
+      put32 (file + sec + 36, 0x40000040);
+      memcpy (file + tail_off, idata.p + first_name,
+              strlen ((const char *) idata.p + first_name) + 1);
+      sec += SECTION_HEADER_SIZE;
+    }
   memcpy (file + sec, ".idata", 6);
   put32 (file + sec + 8, (uint32_t) idata.used);
   put32 (file + sec + 12, IDATA_RVA);
@@ -273,12 +307,14 @@ fixture_build (const struct fixture *fx, size_t *size)
   memcpy (file + HEADERS_SIZE, idata.p, idata.used);
   if (fx->with_section)
     {
-      sec += 40;
+      sec += SECTION_HEADER_SIZE;
       memcpy (file + sec, ".dllpath", 8);
       put32 (file + sec + 8, (uint32_t) sect.used);
       put32 (file + sec + 12, sect_rva);
       put32 (file + sec + 16, (uint32_t) sect_raw);
-      put32 (file + sec + 20, (uint32_t) (HEADERS_SIZE + idata_raw));
+      put32 (file + sec + 20, fx->fault == FAULT_SECTION_PTR_PAST_END
+                                ? PAST_THE_END
+                                : (uint32_t) (HEADERS_SIZE + idata_raw));
       put32 (file + sec + 36, 0x42000040);
       memcpy (file + HEADERS_SIZE + idata_raw, sect.p, sect.used);
     }

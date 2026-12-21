@@ -452,25 +452,33 @@ test_checksum_kept_zero (void)
   free (data);
 }
 
+/* dllpath_parse refuses the image FX builds with a message holding WANT.  */
 static void
-expect_parse_error (enum fixture_fault fault, const char *want)
+expect_image_refused (const struct fixture *fx, const char *want)
 {
-  struct fixture fx = standard ();
   struct dllpath_image img;
   char err[DLLPATH_ERROR_SIZE];
   unsigned char *data;
   size_t size;
 
-  fx.fault = fault;
-  data = fixture_build (&fx, &size);
+  data = fixture_build (fx, &size);
   CHECK (dllpath_parse (&img, data, size, err) == -1);
   if (!strstr (err, want))
     {
       fprintf (stderr, "FAIL %s, fault %d: wanted \"%s\" in \"%s\"\n",
-               current_test, (int) fault, want, err);
+               current_test, (int) fx->fault, want, err);
       failures++;
     }
   free (data);
+}
+
+static void
+expect_parse_error (enum fixture_fault fault, const char *want)
+{
+  struct fixture fx = standard ();
+
+  fx.fault = fault;
+  expect_image_refused (&fx, want);
 }
 
 static void
@@ -486,6 +494,27 @@ test_faults (void)
   expect_parse_error (FAULT_DUPLICATE_ENTRY, "twice");
   expect_parse_error (FAULT_UNTERMINATED, "no name that ends inside it");
   expect_parse_error (FAULT_SLOT_PAST_END, "does not fit in its section");
+  expect_parse_error (FAULT_SECTION_PTR_PAST_END, "section is truncated");
+}
+
+/* A slot holds its name and then zeros, and no two slots share a byte, so
+   that writing a slot changes nothing but that slot.  */
+static void
+test_slot_extent (void)
+{
+  struct fixture fx = standard ();
+
+  current_test = "slot extent";
+  expect_parse_error (FAULT_PADDING_DIRTY, "holds data after its name");
+  expect_parse_error (FAULT_SLOTS_OVERLAP, "the slots of mylib.dll and "
+                      "lib.dll overlap");
+
+  /* The section says a slot is larger than the linker reserved, so the zeros
+     it expects run into the data that follows.  */
+  fx.n_statics = 1;
+  fx.n_delayed = 0;
+  fx.section_slot_size = 301 + 40;
+  expect_image_refused (&fx, "holds data after its name");
 }
 
 static void
@@ -557,6 +586,22 @@ run (int argc, const char **argv, char *out, size_t out_size)
   return rc;
 }
 
+/* Whether the file at PATH holds exactly the SIZE bytes of DATA.  */
+static int
+file_holds (const char *path, const unsigned char *data, size_t size)
+{
+  FILE *f = fopen (path, "rb");
+  unsigned char *back = xmalloc (size + 1);
+  int same;
+
+  same = f && fread (back, 1, size + 1, f) == size
+         && memcmp (back, data, size) == 0;
+  if (f)
+    fclose (f);
+  free (back);
+  return same;
+}
+
 static void
 test_cli (void)
 {
@@ -603,16 +648,7 @@ test_cli (void)
 
   /* Revert, on the command line: the file is again the bytes it was.  */
   CHECK (run (6, revert, out, sizeof out) == 0);
-  {
-    FILE *f = fopen ("t-cli.exe", "rb");
-    unsigned char *back = xmalloc (size + 1);
-
-    CHECK (f && fread (back, 1, size + 1, f) == size);
-    CHECK (memcmp (back, data, size) == 0);
-    if (f)
-      fclose (f);
-    free (back);
-  }
+  CHECK (file_holds ("t-cli.exe", data, size));
 
   CHECK (run (2, none, out, sizeof out) == 2);
   CHECK (run (6, both, out, sizeof out) == 2);
@@ -621,6 +657,38 @@ test_cli (void)
   CHECK (run (3, missing, out, sizeof out) == 1);
 
   remove ("t-cli.exe");
+  free (data);
+}
+
+/* Sections that overlap at a slot: an earlier one maps a few raw bytes of a
+   copy of the name there, a later one holds the whole slot.  The name is read
+   from the copy and the slot lies in the later section, so dllpath refuses
+   the file instead of writing a slot's worth of bytes into a copy that holds
+   a few.  Run under AddressSanitizer, a write there is an overflow.  */
+static void
+test_overlapping_sections (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *data;
+  size_t size;
+  char out[4096];
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            "t-overlap.exe" };
+  const char *revert[] = { "dllpath", "--revert", "mylib.dll",
+                           "t-overlap.exe" };
+
+  current_test = "overlapping sections";
+  expect_parse_error (FAULT_SECTIONS_OVERLAP,
+                      "is not where the descriptor reads its name");
+
+  fx.fault = FAULT_SECTIONS_OVERLAP;
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-overlap.exe", data, size) == 0);
+  CHECK (run (5, replace, out, sizeof out) == 1);
+  CHECK (file_holds ("t-overlap.exe", data, size));
+  CHECK (run (4, revert, out, sizeof out) == 1);
+  CHECK (file_holds ("t-overlap.exe", data, size));
+  remove ("t-overlap.exe");
   free (data);
 }
 
@@ -724,8 +792,10 @@ main (int argc, char **argv)
   test_no_section ();
   test_checksum_kept_zero ();
   test_faults ();
+  test_slot_extent ();
   test_not_pe ();
   test_cli ();
+  test_overlapping_sections ();
   test_mutations ();
 
   if (failures)
