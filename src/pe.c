@@ -949,6 +949,15 @@ dllpath_revert (struct dllpath_image *img, const char *name, char *err)
   return count;
 }
 
+/* The byte at I as the checksum counts it: the four bytes of the checksum
+   field, wherever they lie, count as zero.  The field is not always aligned
+   to a 16-bit word, so the words are made up byte by byte.  */
+static uint32_t
+checksum_byte (const unsigned char *data, size_t i, size_t field)
+{
+  return i >= field && i - field < 4 ? 0 : data[i];
+}
+
 uint32_t
 dllpath_checksum (const unsigned char *data, size_t size, size_t checksum_off)
 {
@@ -957,13 +966,10 @@ dllpath_checksum (const unsigned char *data, size_t size, size_t checksum_off)
 
   for (i = 0; i < size; i += 2)
     {
-      uint32_t word;
+      uint32_t word = checksum_byte (data, i, checksum_off);
 
-      if (i >= checksum_off && i < checksum_off + 4)
-        continue;
-      word = data[i];
       if (i + 1 < size)
-        word |= (uint32_t) data[i + 1] << 8;
+        word |= checksum_byte (data, i + 1, checksum_off) << 8;
       sum += word;
       sum = (sum & 0xffff) + (sum >> 16);
     }

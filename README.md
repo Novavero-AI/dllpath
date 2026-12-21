@@ -70,9 +70,10 @@ reverted, the file is byte for byte what the linker wrote. `--replace` and
 dllpath refuses the whole file, changing nothing, if any `--replace` or
 `--revert` cannot be done, refuses a signed file (sign after dllpath), and
 refuses a file larger than 2 GiB, which no PE image is. It
-opens the file for writing only if an operation changes a byte, and writes
-only the bytes that changed, so an operation that finds its slot as it would
-write it succeeds on a read-only file.
+opens the file for writing only if a byte changes, and writes only the bytes
+that changed, so an operation that finds its slot as it would write it
+succeeds on a read-only file. The PE checksum is set to the file's whenever
+its field is not zero, so a stale one is repaired even where no slot changes.
 [docs/reference/dllpath-section.md](docs/reference/dllpath-section.md) describes the section and
 what dllpath checks before it writes.
 
