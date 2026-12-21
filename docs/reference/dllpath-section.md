@@ -93,7 +93,8 @@ The slots:
   the end of the file.
 - Each slot holds a NUL-terminated name that is the entry's name or an
   absolute path, with a drive letter, ending in it, compared without regard
-  to case. Every byte after the NUL is zero.
+  to case. Every byte after the NUL is zero. A path that another tool wrote
+  with the `\\?\` prefix is read as the path it is.
 - No two slots share a byte.
 - No slot touches the headers (every byte below `SizeOfHeaders`, or below the
   end of the section table where that is later), the raw data of the
@@ -101,6 +102,18 @@ The slots:
   the import table and of the delay import table, and the descriptor that
   ends each.
 
+The path that `--replace` writes into a slot:
+
+- It is ASCII, absolute (a drive letter, a colon and a separator), holds none
+  of the characters `"*<>?|` or a control character, and has no colon but the
+  drive's.
+- Its parts are separated by `/` or `\`, and the slot holds `\` in each
+  place. A part that is empty (two separators in a row, or a separator at the
+  end), `.` or `..` is refused, and so is one that ends in a period or a
+  space, which Windows drops, and the `\\?\` prefix, since a path within
+  the loader's limit does not need it.
+- It ends in the name the import was linked as, compared without regard to
+  case, and with its NUL it is at most 260 bytes and fits the slot.
 The linker places each slot in the import names area. dllpath does not know
 what the bytes around a slot mean, so the parts above are the only ones it
 protects, and a write changes only the bytes of its slot and the checksum

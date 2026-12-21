@@ -290,15 +290,20 @@ test_rewrite (void)
   free (shorter);
 }
 
-/* Each form of absolute path dllpath writes as it is given, slashes turned
-   to backslashes, the \\?\ prefix kept.  */
+/* Each form of absolute path dllpath writes, slashes turned to
+   backslashes.  */
 static void
 test_path_forms (void)
 {
   static const char *const forms[][2] = {
     { "C:\\x\\mylib.dll", "C:\\x\\mylib.dll" },
     { "D:/x/MYLIB.DLL", "D:\\x\\MYLIB.DLL" },
-    { "\\\\?\\C:\\x\\mylib.dll", "\\\\?\\C:\\x\\mylib.dll" },
+    { "C:/nix/store/x-mylib/bin/mylib.dll",
+      "C:\\nix\\store\\x-mylib\\bin\\mylib.dll" },
+    { "C:\\nix/store\\x-mylib/bin\\mylib.dll",
+      "C:\\nix\\store\\x-mylib\\bin\\mylib.dll" },
+    { "C:/mylib.dll", "C:\\mylib.dll" },
+    { "c:\\.x\\a.b\\x..y\\mylib.dll", "c:\\.x\\a.b\\x..y\\mylib.dll" },
   };
   struct fixture fx = standard ();
   struct dllpath_image img;
@@ -330,8 +335,7 @@ test_path_forms (void)
 static void
 test_revert (void)
 {
-  static const char *const paths[] = { LIB_PATH, "C:\\s\\mylib.dll",
-                                       "\\\\?\\C:\\s\\mylib.dll" };
+  static const char *const paths[] = { LIB_PATH, "C:\\s\\mylib.dll" };
   static const char *const spellings[] = { "mylib.dll", "MYLIB.DLL" };
   struct fixture fx = standard ();
   struct dllpath_image img;
@@ -367,6 +371,40 @@ test_revert (void)
   /* Reverting a file never written changes nothing.  */
   data = fixture_build (&fx, &size);
   CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_revert (&img, "mylib.dll", err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (memcmp (data, pristine, size) == 0);
+  free (data);
+  free (pristine);
+}
+
+/* A slot may hold a path with the \\?\ prefix, which another tool wrote:
+   dllpath reads it as the path it is, and a revert gives back the name.  */
+static void
+test_prefixed_slot (void)
+{
+  static const char prefixed[] = "\\\\?\\C:\\s\\mylib.dll";
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *pristine, *data;
+  const struct dllpath_import *imp;
+  size_t size;
+
+  current_test = "prefixed slot";
+  pristine = fixture_build (&fx, &size);
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  imp = find (&img, "mylib.dll");
+  CHECK (imp != NULL);
+  if (imp)
+    memcpy (data + imp->name_off, prefixed, sizeof prefixed);
+  dllpath_free (&img);
+
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  imp = find (&img, "mylib.dll");
+  CHECK (imp && strcmp (dllpath_current (&img, imp), prefixed) == 0);
   CHECK (dllpath_revert (&img, "mylib.dll", err) == 1);
   dllpath_finish (&img);
   dllpath_free (&img);
@@ -456,13 +494,54 @@ test_refusals (void)
     static const char *const relative[] = {
       "", "mylib.dll", "lib\\mylib.dll", "..\\deps/v1/mylib.dll",
       ".\\mylib.dll", "\\nix\\store\\x-mylib\\bin\\mylib.dll",
-      "C:mylib.dll", "\\\\?\\lib\\mylib.dll", "\\\\server\\share\\mylib.dll"
+      "C:mylib.dll", "\\\\server\\share\\mylib.dll"
     };
 
     for (i = 0; i < sizeof relative / sizeof relative[0]; i++)
       expect_refusal (&fx, "mylib.dll", relative[i],
                       "not an absolute path with a drive letter");
   }
+  /* The prefix, in either spelling and before or after the path forms
+     above, is refused: a path within the loader's limit does not need it,
+     and a name behind it is not read the way the loader reads one.  */
+  expect_refusal (&fx, "mylib.dll", "\\\\?\\C:\\x\\mylib.dll",
+                  "starts with the \\\\?\\ prefix");
+  expect_refusal (&fx, "mylib.dll", "//?/C:/x/mylib.dll",
+                  "starts with the \\\\?\\ prefix");
+  expect_refusal (&fx, "mylib.dll", "\\\\?\\lib\\mylib.dll",
+                  "starts with the \\\\?\\ prefix");
+  /* A path with a "." or ".." component, two separators in a row or a
+     separator at its end is refused, naming the path, whichever separator
+     it uses.  */
+  expect_refusal (&fx, "mylib.dll", "C:\\x\\..\\mylib.dll",
+                  "C:\\x\\..\\mylib.dll has a . or .. component");
+  expect_refusal (&fx, "mylib.dll", "C:/x/./mylib.dll",
+                  "C:\\x\\.\\mylib.dll has a . or .. component");
+  expect_refusal (&fx, "mylib.dll", "C:/x/y/..",
+                  "C:\\x\\y\\.. has a . or .. component");
+  expect_refusal (&fx, "mylib.dll", "C:\\x\\\\mylib.dll",
+                  "C:\\x\\\\mylib.dll has two separators in a row");
+  expect_refusal (&fx, "mylib.dll", "C:/x//mylib.dll",
+                  "C:\\x\\\\mylib.dll has two separators in a row");
+  expect_refusal (&fx, "mylib.dll", "C:\\x/\\mylib.dll",
+                  "has two separators in a row");
+  expect_refusal (&fx, "mylib.dll", "C:\\\\mylib.dll",
+                  "has two separators in a row");
+  /* A component that ends in a period or a space is refused: Windows drops
+     it, so the loader would open another file.  */
+  expect_refusal (&fx, "mylib.dll", "C:/nix/store/x-mylib./bin/mylib.dll",
+                  "C:\\nix\\store\\x-mylib.\\bin\\mylib.dll has a component "
+                  "that ends in a period or a space");
+  expect_refusal (&fx, "mylib.dll", "C:\\x\\...\\mylib.dll",
+                  "ends in a period or a space");
+  expect_refusal (&fx, "mylib.dll", "C:\\x \\mylib.dll",
+                  "ends in a period or a space");
+  expect_refusal (&fx, "mylib.dll", "C:\\x\\mylib.dll\\",
+                  "C:\\x\\mylib.dll\\ ends in a separator");
+  expect_refusal (&fx, "mylib.dll", "C:/x/mylib.dll/",
+                  "C:\\x\\mylib.dll\\ ends in a separator");
+  expect_refusal (&fx, "mylib.dll", "C:/",
+                  "C:\\ ends in a separator");
   expect_refusal (&fx, "mylib.dll", "C:\\nix\\store\\x\\other.dll",
                   "does not end in mylib.dll");
   expect_refusal (&fx, "mylib.dll", "C:\\a:b\\mylib.dll",
@@ -471,6 +550,13 @@ test_refusals (void)
                   "Windows does not allow");
   expect_refusal (&fx, "absent.dll", "C:\\x\\absent.dll",
                   "imports no DLL named absent.dll");
+
+  /* A character outside ASCII, as UTF-8 or as one byte, is named by its
+     path.  */
+  expect_refusal (&fx, "mylib.dll", "C:\\caf\xc3\xa9\\mylib.dll",
+                  "caf\xc3\xa9\\mylib.dll is not plain ASCII");
+  expect_refusal (&fx, "mylib.dll", "C:\\caf\xe9\\mylib.dll",
+                  "is not plain ASCII");
 
   /* A path that does not fit its slot.  */
   fx.slot_size = 64;
@@ -1171,6 +1257,59 @@ test_cli_file_sizes (void)
     }
 }
 
+/* A path given with forward slashes, or with both kinds, makes the file that
+   the same path with backslashes does, and a path with a "..", a doubled
+   separator, a trailing one or a part that ends in a period changes
+   nothing.  */
+static void
+test_cli_slashes (void)
+{
+  static const char *const forward = "C:/nix/store/"
+    "0123456789abcdfghijklmnpqrsvwxyz-mylib/bin/mylib.dll";
+  static const char *const mixed = "C:\\nix/store\\"
+    "0123456789abcdfghijklmnpqrsvwxyz-mylib/bin\\mylib.dll";
+  static const char *const refused[] = {
+    "C:\\nix\\..\\mylib.dll", "C:/nix/../mylib.dll", "C:/nix//mylib.dll",
+    "C:/nix/mylib.dll/", "C:/nix./mylib.dll"
+  };
+  struct fixture fx = standard ();
+  unsigned char *data, *want;
+  size_t size, i;
+  char out[4096];
+  const char *with_backslashes[] = { "dllpath", "--replace", "mylib.dll",
+                                     LIB_PATH, "t-slash.exe" };
+  const char *with_slashes[] = { "dllpath", "--replace", "mylib.dll", NULL,
+                                 "t-slash.exe" };
+
+  current_test = "command line slashes";
+  data = fixture_build (&fx, &size);
+  want = xmalloc (size + 1);
+  CHECK (write_bytes ("t-slash.exe", data, size) == 0);
+  CHECK (run (5, with_backslashes, out, sizeof out) == 0);
+  CHECK (read_bytes ("t-slash.exe", want, size + 1) == size);
+  CHECK (memcmp (want, data, size) != 0);
+
+  with_slashes[3] = forward;
+  CHECK (write_bytes ("t-slash.exe", data, size) == 0);
+  CHECK (run (5, with_slashes, out, sizeof out) == 0);
+  CHECK (file_holds ("t-slash.exe", want, size));
+  with_slashes[3] = mixed;
+  CHECK (write_bytes ("t-slash.exe", data, size) == 0);
+  CHECK (run (5, with_slashes, out, sizeof out) == 0);
+  CHECK (file_holds ("t-slash.exe", want, size));
+
+  for (i = 0; i < sizeof refused / sizeof refused[0]; i++)
+    {
+      with_slashes[3] = refused[i];
+      CHECK (write_bytes ("t-slash.exe", data, size) == 0);
+      CHECK (run (5, with_slashes, out, sizeof out) == 1);
+      CHECK (file_holds ("t-slash.exe", data, size));
+    }
+  remove ("t-slash.exe");
+  free (want);
+  free (data);
+}
+
 /* A checksum the linker wrote that is not the file's is repaired, though
    every slot is as the operation would write it; a file given no checksum
    is given none.  */
@@ -1608,6 +1747,7 @@ main (int argc, char **argv)
   test_rewrite ();
   test_path_forms ();
   test_revert ();
+  test_prefixed_slot ();
   test_revert_refusals ();
   test_refusals ();
   test_no_section ();
@@ -1622,6 +1762,7 @@ main (int argc, char **argv)
   test_cli_writes ();
   test_cli_checksum ();
   test_cli_file_sizes ();
+  test_cli_slashes ();
   test_cli_stale_checksum ();
 #ifdef _WIN32
   test_long_path ();

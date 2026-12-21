@@ -34,6 +34,10 @@
 #define NAME_MALFORMED (-1)  /* empty, or holding a control character */
 #define NAME_UNENDED (-2)    /* no NUL within the bytes read */
 
+/* The most of a path an error message quotes, so that the reason that
+   follows it always fits in the message.  */
+#define PATH_SHOWN 160
+
 /* The imports array starts with room for this many and doubles when full.  */
 #define INITIAL_IMPORT_CAPACITY 16
 
@@ -194,17 +198,29 @@ base_name (const char *path)
   return base;
 }
 
-/* The path PATH, with backslashes, names after any \\?\ prefix: P.  */
+/* The prefix that has Windows take the rest of a path as it is.  */
+#define LONG_PATH_PREFIX "\\\\?\\"
+
+/* Whether PATH, with backslashes, starts with the long path prefix.  */
+static int
+has_long_path_prefix (const char *path)
+{
+  return strncmp (path, LONG_PATH_PREFIX, strlen (LONG_PATH_PREFIX)) == 0;
+}
+
+/* The part of PATH, with backslashes, that follows its long path prefix, or
+   PATH itself where it has none.  A slot may hold a path with the prefix,
+   which a file can get from another tool, though dllpath writes none.  */
 static const char *
 skip_prefix (const char *path)
 {
-  return strncmp (path, "\\\\?\\", 4) == 0 ? path + 4 : path;
+  return has_long_path_prefix (path) ? path + strlen (LONG_PATH_PREFIX) : path;
 }
 
 /* Whether PATH, with backslashes, is absolute: a drive letter, a colon and
-   a backslash, after any \\?\ prefix.  A path without them resolves against
-   the process's current directory or drive, not the program's, so the DLL
-   it loads depends on where the program is started from.  */
+   a backslash, after any long path prefix.  A path without them resolves
+   against the process's current directory or drive, not the program's, so
+   the DLL it loads depends on where the program is started from.  */
 static int
 is_absolute_path (const char *path)
 {
@@ -212,6 +228,18 @@ is_absolute_path (const char *path)
 
   return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'))
          && p[1] == ':' && p[2] == '\\';
+}
+
+/* Whether PATH holds only ASCII characters.  The loader reads an import name
+   in the process's code page, so a character outside ASCII would load a
+   different file than the one named, or none.  */
+static int
+is_ascii (const char *path)
+{
+  for (; *path; path++)
+    if ((unsigned char) *path >= 0x80)
+      return 0;
+  return 1;
 }
 
 /* Whether PATH, with backslashes, holds only what Windows allows in a path:
@@ -227,6 +255,38 @@ is_valid_path (const char *path)
         || strchr ("\"*<>?|", p[i]) || (p[i] == ':' && i != 1))
       return 0;
   return 1;
+}
+
+/* Why PATH, absolute and with backslashes, is not a plain path to a file, or
+   NULL where it is: a "." or ".." component names a directory by where the
+   path has been, which Windows settles before the loader opens the file; an
+   empty component is a doubled separator, or a path that ends in one; and
+   Windows drops a period or a space that ends a component, so the loader
+   would open another file than the one the path names.  */
+static const char *
+component_fault (const char *path)
+{
+  const char *start = skip_prefix (path) + 3; /* after the drive and its
+                                                 backslash */
+
+  for (;;)
+    {
+      const char *end = strchr (start, '\\');
+      size_t length = end ? (size_t) (end - start) : strlen (start);
+
+      if (length == 0)
+        return end ? "has two separators in a row"
+                   : "ends in a separator, not in a file name";
+      if ((length == 1 && start[0] == '.')
+          || (length == 2 && start[0] == '.' && start[1] == '.'))
+        return "has a . or .. component; give the path it resolves to";
+      if (start[length - 1] == '.' || start[length - 1] == ' ')
+        return "has a component that ends in a period or a space, which "
+               "Windows drops";
+      if (!end)
+        return NULL;
+      start = end + 1;
+    }
 }
 
 /* The length of the name at P, which must end within ROOM bytes, and within
@@ -899,30 +959,43 @@ int
 dllpath_replace (struct dllpath_image *img, const char *name,
                  const char *path, char *err)
 {
-  char buf[MAX_SLOT_SIZE + 1] = { 0 };
+  /* Zeroed, so that the checks of the path, which read up to three
+     characters past its prefix, read only bytes that have a value; Clang's
+     analyzer cannot see that they stop at the NUL.  */
+  char buf[DLLPATH_LOADER_LIMIT] = { 0 };
+  const char *fault;
   size_t len, i;
   int count;
 
   err[0] = 0;
   len = strlen (path);
-  if (len > MAX_SLOT_SIZE)
-    return fail (err, "the path for %s is too long", name);
+  if (len + 1 > DLLPATH_LOADER_LIMIT)
+    return fail (err, "%.*s%s is %lu bytes with its NUL, past the loader's "
+                 "limit of %d; a shorter derivation name makes it fit",
+                 PATH_SHOWN, path, len > PATH_SHOWN ? "..." : "",
+                 (unsigned long) (len + 1), DLLPATH_LOADER_LIMIT);
   for (i = 0; i <= len; i++)
     buf[i] = path[i] == '/' ? '\\' : path[i];
 
+  if (has_long_path_prefix (buf))
+    return fail (err, "%s starts with the \\\\?\\ prefix, which dllpath does "
+                 "not write: no path within the loader's limit needs it", buf);
   if (!is_absolute_path (buf))
     return fail (err, "%s is not an absolute path with a drive letter; "
                  "Windows would resolve it against the current directory, "
                  "not the program's", buf);
+  if (!is_ascii (buf))
+    return fail (err, "%s is not plain ASCII; the loader reads an import "
+                 "name in the process's code page, and store paths are "
+                 "ASCII", buf);
   if (!is_valid_path (buf))
     return fail (err, "%s holds a character Windows does not allow in a "
                  "path", buf);
+  fault = component_fault (buf);
+  if (fault)
+    return fail (err, "%s %s", buf, fault);
   if (ascii_casecmp (base_name (buf), name) != 0)
     return fail (err, "%s does not end in %s", buf, name);
-  if (len + 1 > DLLPATH_LOADER_LIMIT)
-    return fail (err, "%s is %lu bytes with its NUL, past the loader's "
-                 "limit of %d; a shorter derivation name makes it fit",
-                 buf, (unsigned long) (len + 1), DLLPATH_LOADER_LIMIT);
 
   count = writable_slots (img, name, err);
   if (count < 0)
