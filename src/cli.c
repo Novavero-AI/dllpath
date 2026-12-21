@@ -377,7 +377,9 @@ write_spans (const char *path, const unsigned char *data,
 
 /* Write what the operations changed in IMG into the file at PATH, where
    BEFORE is the file as it was read: the slots that changed, then the
-   checksum.  A file no operation changed is not opened for writing.  */
+   checksum.  A checksum the linker wrote that is not the file's is a change
+   too, whether or not a slot changed.  A file with nothing changed is not
+   opened for writing.  */
 static int
 write_changes (const char *path, struct dllpath_image *img,
                const unsigned char *before, FILE *err)
@@ -396,15 +398,12 @@ write_changes (const char *path, struct dllpath_image *img,
         && changed_span (before, img->data, img->imports[i].name_off,
                          img->slot_size, &spans[n]))
       n++;
+  dllpath_finish (img);
+  if (img->size >= 4 && img->checksum_off <= img->size - 4
+      && changed_span (before, img->data, img->checksum_off, 4, &spans[n]))
+    n++;
   if (n > 0)
-    {
-      dllpath_finish (img);
-      if (img->size >= 4 && img->checksum_off <= img->size - 4
-          && changed_span (before, img->data, img->checksum_off, 4,
-                           &spans[n]))
-        n++;
-      rc = write_spans (path, img->data, spans, n, err);
-    }
+    rc = write_spans (path, img->data, spans, n, err);
   free (spans);
   return rc;
 }

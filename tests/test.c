@@ -520,6 +520,116 @@ test_no_section (void)
   free (data);
 }
 
+/* The PE checksum by binutils' algorithm, which Microsoft does not document:
+   the 16-bit words of the file, an odd last byte as a word of its own, the
+   checksum field taken as zero, added in turn with the carry out of 16 bits
+   folded back in after each, and the size of the file added to the result.
+   Written plainly and apart from dllpath_checksum, so that a mistake in
+   either shows against the other.  FIELD is not more than SIZE - 4.  */
+static uint32_t
+reference_checksum (const unsigned char *data, size_t size, size_t field)
+{
+  size_t words = (size + 1) / 2, i;
+  unsigned char *image = xcalloc (2 * words, 1);
+  uint32_t sum = 0;
+
+  memcpy (image, data, size);
+  memset (image + field, 0, 4);
+  for (i = 0; i < words; i++)
+    {
+      sum += (uint32_t) image[2 * i] | ((uint32_t) image[2 * i + 1] << 8);
+      sum = (sum & 0xffff) + (sum >> 16);
+    }
+  sum = (sum & 0xffff) + (sum >> 16);
+  free (image);
+  return sum + (uint32_t) size;
+}
+
+/* The checksum of buffers of every size and field offset, even and odd,
+   agrees with the reference: a field that straddles two words, an odd last
+   byte, and a sum whose carries reach past 16 bits.  */
+static void
+test_checksum_reference (void)
+{
+  static const size_t big_sizes[] = { 600000, 600001 };
+  uint32_t state = 777;
+  size_t round, i;
+
+  current_test = "checksum against the reference";
+  for (round = 0; round < 4000; round++)
+    {
+      size_t size = 4 + round % 61, field;
+      unsigned char data[64];
+
+      for (i = 0; i < size; i++)
+        {
+          state = state * 1103515245u + 12345u;
+          data[i] = (unsigned char) (state >> 16);
+        }
+      field = (round / 7) % (size - 3);
+      CHECK (dllpath_checksum (data, size, field)
+             == reference_checksum (data, size, field));
+    }
+  for (i = 0; i < sizeof big_sizes / sizeof big_sizes[0]; i++)
+    {
+      size_t size = big_sizes[i], at, field;
+      unsigned char *data = xmalloc (size);
+
+      for (at = 0; at < size; at++)
+        {
+          state = state * 1103515245u + 12345u;
+          data[at] = (unsigned char) (state >> 16);
+        }
+      for (field = 200; field < 204; field++)
+        CHECK (dllpath_checksum (data, size, field)
+               == reference_checksum (data, size, field));
+      memset (data, 0xff, size);
+      CHECK (dllpath_checksum (data, size, 201)
+             == reference_checksum (data, size, 201));
+      memset (data, 0, size);
+      CHECK (dllpath_checksum (data, size, 201)
+             == reference_checksum (data, size, 201));
+      free (data);
+    }
+}
+
+/* An image whose e_lfanew is even and one whose is odd, which puts the
+   checksum field off a word boundary, hold the reference checksum after a
+   write replaces the one the field held.  */
+static void
+test_checksum_alignment (void)
+{
+  static const uint32_t offsets[] = { 0x80, 0x81 };
+  size_t i;
+
+  current_test = "checksum alignment";
+  for (i = 0; i < sizeof offsets / sizeof offsets[0]; i++)
+    {
+      struct fixture fx = standard ();
+      struct dllpath_image img;
+      char err[DLLPATH_ERROR_SIZE];
+      unsigned char *data;
+      size_t size;
+      uint32_t before;
+
+      fx.pe_offset = offsets[i];
+      data = fixture_build (&fx, &size);
+      CHECK (dllpath_parse (&img, data, size, err) == 0);
+      CHECK (img.checksum_off % 2 == i);
+      before = read32 (data + img.checksum_off);
+      CHECK (before != 0);
+      CHECK (before == reference_checksum (data, size, img.checksum_off));
+
+      CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+      dllpath_finish (&img);
+      CHECK (read32 (data + img.checksum_off) != before);
+      CHECK (read32 (data + img.checksum_off)
+             == reference_checksum (data, size, img.checksum_off));
+      dllpath_free (&img);
+      free (data);
+    }
+}
+
 static void
 test_checksum_kept_zero (void)
 {
@@ -961,6 +1071,59 @@ test_cli_writes (void)
   free (data);
 }
 
+/* The bytes of the file at PATH, which hold at most CAPACITY: their number,
+   or 0 if the file cannot be read.  */
+static size_t
+read_bytes (const char *path, unsigned char *data, size_t capacity)
+{
+  FILE *f = fopen (path, "rb");
+  size_t n = 0;
+
+  if (f)
+    {
+      n = fread (data, 1, capacity, f);
+      fclose (f);
+    }
+  return n;
+}
+
+/* The checksum a --replace writes is the checksum of the file as written,
+   which is not the one the file held, at a field on a word boundary and off
+   one.  */
+static void
+test_cli_checksum (void)
+{
+  static const uint32_t offsets[] = { 0x80, 0x81 };
+  size_t i;
+
+  current_test = "command line checksum";
+  for (i = 0; i < sizeof offsets / sizeof offsets[0]; i++)
+    {
+      struct fixture fx = standard ();
+      unsigned char *data, *back;
+      size_t size, back_size, field;
+      char out[4096];
+      const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                                "t-sum.exe" };
+
+      fx.pe_offset = offsets[i];
+      data = fixture_build (&fx, &size);
+      back = xmalloc (size + 1);
+      CHECK (write_bytes ("t-sum.exe", data, size) == 0);
+      CHECK (run (5, replace, out, sizeof out) == 0);
+      back_size = read_bytes ("t-sum.exe", back, size + 1);
+      CHECK (back_size == size);
+
+      /* The field is where the PE header puts it, apart from dllpath.  */
+      field = (size_t) read32 (data + 0x3c) + 24 + 64;
+      CHECK (read32 (back + field) == reference_checksum (back, size, field));
+      CHECK (read32 (back + field) != read32 (data + field));
+      remove ("t-sum.exe");
+      free (back);
+      free (data);
+    }
+}
+
 /* A file is read whole whatever its size: before the reader's buffer fills,
    as it does, and after it grows.  The bytes after the last section, which
    the checksum covers, are what shows a file read short.  */
@@ -1006,6 +1169,52 @@ test_cli_file_sizes (void)
       free (padded);
       free (data);
     }
+}
+
+/* A checksum the linker wrote that is not the file's is repaired, though
+   every slot is as the operation would write it; a file given no checksum
+   is given none.  */
+static void
+test_cli_stale_checksum (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *data, *written;
+  size_t size, field;
+  uint32_t correct;
+  char out[4096];
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            "t-stale.exe" };
+
+  current_test = "command line stale checksum";
+  data = fixture_build (&fx, &size);
+  written = xmalloc (size + 1);
+  field = (size_t) read32 (data + 0x3c) + 24 + 64;
+  CHECK (write_bytes ("t-stale.exe", data, size) == 0);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (read_bytes ("t-stale.exe", written, size + 1) == size);
+  correct = read32 (written + field);
+  CHECK (correct == reference_checksum (written, size, field));
+  CHECK (correct != read32 (data + field));
+
+  /* The checksum the file had comes back, and the same replace finds each
+     slot as it would write it.  */
+  put_32 (written, field, read32 (data + field));
+  CHECK (write_bytes ("t-stale.exe", written, size) == 0);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (read_bytes ("t-stale.exe", written, size + 1) == size);
+  CHECK (read32 (written + field) == correct);
+  remove ("t-stale.exe");
+  free (data);
+
+  fx.checksum = 0;
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-stale.exe", data, size) == 0);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (read_bytes ("t-stale.exe", written, size + 1) == size);
+  CHECK (read32 (written + field) == 0);
+  remove ("t-stale.exe");
+  free (data);
+  free (written);
 }
 
 #ifndef _WIN32
@@ -1402,6 +1611,8 @@ main (int argc, char **argv)
   test_revert_refusals ();
   test_refusals ();
   test_no_section ();
+  test_checksum_reference ();
+  test_checksum_alignment ();
   test_checksum_kept_zero ();
   test_faults ();
   test_slot_extent ();
@@ -1409,7 +1620,9 @@ main (int argc, char **argv)
   test_not_pe ();
   test_cli ();
   test_cli_writes ();
+  test_cli_checksum ();
   test_cli_file_sizes ();
+  test_cli_stale_checksum ();
 #ifdef _WIN32
   test_long_path ();
 #else

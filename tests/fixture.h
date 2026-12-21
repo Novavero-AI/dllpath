@@ -60,6 +60,8 @@ struct fixture
   uint32_t section_slot_size; /* what the .dllpath section says, slot_size
                                  if 0 */
   int pe32;             /* a 32-bit image, else PE32+ */
+  uint32_t pe_offset;   /* e_lfanew, 0x80 if 0; an odd one leaves the
+                           checksum field off a 16-bit word boundary */
   int checksum;         /* write a checksum, as a linker may */
   int is_signed;        /* give the image a certificate table */
   int reverse_entries;  /* list each group's entries last descriptor

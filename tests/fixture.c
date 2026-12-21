@@ -146,7 +146,7 @@ fixture_build (const struct fixture *fx, size_t *size)
   uint32_t sect_rva, n_entries_static, n_entries;
   int n_sections = fx->with_section ? 2 : 1;
   size_t opt_size = fx->pe32 ? 96 + 16 * 8 : 112 + 16 * 8;
-  size_t pe = 0x80, sec;
+  size_t pe = fx->pe_offset ? fx->pe_offset : 0x80, sec;
 
   idata.p = xcalloc (1, IDATA_CAPACITY);
   idata.used = 0;
