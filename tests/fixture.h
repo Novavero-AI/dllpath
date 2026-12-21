@@ -21,15 +21,32 @@ enum fixture_fault
   FAULT_DUPLICATE_ENTRY,/* two entries name one descriptor */
   FAULT_UNTERMINATED,   /* a slot is full, with no NUL */
   FAULT_SLOT_PAST_END,  /* the last slot runs past its section */
-  FAULT_SECTIONS_OVERLAP,/* an earlier section holds the first slot's name
-                            from a copy elsewhere in the file, and a later
-                            one holds the whole slot */
+  FAULT_SECTIONS_DESCEND,/* the .dllpath section is below .idata in
+                            address, and after it in the section table */
+  FAULT_SECTIONS_OVERLAP,/* the .dllpath section starts inside .idata */
   FAULT_PADDING_DIRTY,  /* a byte after the first slot's name is not zero */
   FAULT_SLOTS_OVERLAP,  /* the second descriptor names the middle of the
                            first slot's name, where a name of its own ends
                            with the slot's zeros */
-  FAULT_SECTION_PTR_PAST_END /* the .dllpath section's data starts past the
+  FAULT_SECTION_PTR_PAST_END,/* the .dllpath section's data starts past the
                                 end of the file */
+  FAULT_TERMINATOR_NAME_ONLY,/* the import table ends in a descriptor whose
+                                Name is zero and whose other fields are not */
+  FAULT_FIRST_THUNK_ZERO,/* the second import descriptor has no
+                            FirstThunk, and names a DLL */
+  FAULT_NAME_TOO_LONG,  /* the first import's name has no end within the
+                           bytes dllpath reads for one */
+  FAULT_SLOT_ON_TERMINATOR,/* the only import, a static one, has its name and
+                              so its slot where the import table's
+                              terminator is, whose Name stays zero */
+  FAULT_SLOT_ON_DELAY_TERMINATOR,/* the same for the only import, a delayed
+                                    one, and the delay import table */
+  FAULT_SLOT_ON_RECORD, /* the only import's slot is the .dllpath section's
+                           own record of its name, followed by zeros */
+  FAULT_SLOT_ON_DESCRIPTOR/* the only import, a static one, has its name and
+                             so its slot over the TimeDateStamp and
+                             ForwarderChain of its own descriptor, which hold
+                             zeros */
 };
 
 struct fixture
@@ -45,6 +62,8 @@ struct fixture
   int pe32;             /* a 32-bit image, else PE32+ */
   int checksum;         /* write a checksum, as a linker may */
   int is_signed;        /* give the image a certificate table */
+  int reverse_entries;  /* list each group's entries last descriptor
+                           first, which the format allows */
   enum fixture_fault fault;
 };
 

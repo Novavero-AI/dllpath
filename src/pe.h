@@ -13,11 +13,23 @@
 /* The section format version dllpath reads and the linker writes.  */
 #define DLLPATH_FORMAT_VERSION 3
 
-/* The longest import name, NUL included, that dllpath writes.  The loader's
-   real limit is to be measured (Novavero-AI/nova-pkgs#16); until then it is
-   MAX_PATH.  */
+/* The longest import name, NUL included, that dllpath writes: MAX_PATH, the
+   longest path the Windows API takes without the \\?\ prefix or the
+   long-path opt-in.  A longer path is refused instead of written, since the
+   loader is not known to take it.  */
 #define DLLPATH_LOADER_LIMIT 260
 
+/* The most descriptors dllpath reads from one table: far more than any
+   program imports, and it bounds the time a parse takes, so that a table
+   without a terminator ends.  */
+#define DLLPATH_MAX_DESCRIPTORS 4096
+
+/* The most sections dllpath reads in an image: the limit Microsoft's PE
+   format documentation gives for the Windows loader.  */
+#define DLLPATH_MAX_SECTIONS 96
+
+/* The size of the buffer for a message.  Every ERR that dllpath_parse,
+   dllpath_replace and dllpath_revert take must hold this many bytes.  */
 #define DLLPATH_ERROR_SIZE 512
 
 enum dllpath_kind
@@ -30,9 +42,11 @@ struct dllpath_import
 {
   enum dllpath_kind kind;
   uint32_t desc_rva;    /* the descriptor that names the DLL */
+  size_t desc_off;      /* the descriptor's offset in the file */
   uint32_t name_rva;    /* the name, as the descriptor gives it */
-  size_t name_off;      /* the name's offset in the file */
-  size_t name_room;     /* bytes from name_off to the end of its section */
+  size_t name_off;      /* the name's offset in the file; for a slotted
+                           import, its slot's, which holds slot_size
+                           bytes */
   int slotted;          /* a .dllpath entry covers this import */
   char *original;       /* the name the DLL was linked as */
 };

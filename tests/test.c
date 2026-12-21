@@ -30,6 +30,9 @@
 static int failures;
 static const char *current_test;
 
+/* The size of a section header in the section table.  */
+#define SECTION_HEADER_SIZE 40
+
 #define CHECK(cond)                                                          \
   do                                                                         \
     {                                                                        \
@@ -44,6 +47,7 @@ static const char *current_test;
 
 static const char *const two_statics[] = { "mylib.dll", "KERNEL32.dll" };
 static const char *const one_delayed[] = { "delayed.dll" };
+static const char *const one_short[] = { "a.dll" };
 
 #define LIB_PATH "C:\\nix\\store\\0123456789abcdfghijklmnpqrsvwxyz-mylib\\bin\\mylib.dll"
 #define DELAYED_PATH "C:\\nix\\store\\0123456789abcdfghijklmnpqrsvwxyz-dl\\bin\\delayed.dll"
@@ -123,6 +127,74 @@ test_parse (void)
          && find (&img, "delayed.dll")->kind == DLLPATH_DELAYED);
   CHECK (find (&img, "mylib.dll") != NULL
          && find (&img, "mylib.dll")->kind == DLLPATH_STATIC);
+  dllpath_free (&img);
+  free (data);
+}
+
+/* The entries of each group may come in any order: an import is paired with
+   its entry by its descriptor's address.  */
+static void
+test_entry_order (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size, i;
+
+  current_test = "entry order";
+  fx.reverse_entries = 1;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (img.n_imports == 3);
+  for (i = 0; i < img.n_imports; i++)
+    CHECK (img.imports[i].slotted);
+  CHECK (find (&img, "mylib.dll") != NULL);
+  CHECK (find (&img, "KERNEL32.dll") != NULL);
+  CHECK (find (&img, "delayed.dll") != NULL);
+  CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+  CHECK (dllpath_replace (&img, "delayed.dll", DELAYED_PATH, err) == 1);
+  dllpath_free (&img);
+  free (data);
+}
+
+/* More imports than the array starts with, in each table.  */
+static void
+test_many_imports (void)
+{
+  enum { PER_TABLE = 40, NAME_SIZE = 16 };
+  char names[2 * PER_TABLE][NAME_SIZE];
+  const char *statics[PER_TABLE], *delayed[PER_TABLE];
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size, i;
+
+  current_test = "many imports";
+  for (i = 0; i < 2 * PER_TABLE; i++)
+    {
+      snprintf (names[i], NAME_SIZE, "lib%02lu.dll", (unsigned long) i);
+      if (i < PER_TABLE)
+        statics[i] = names[i];
+      else
+        delayed[i - PER_TABLE] = names[i];
+    }
+  fx.statics = statics;
+  fx.n_statics = PER_TABLE;
+  fx.delayed = delayed;
+  fx.n_delayed = PER_TABLE;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (img.n_imports == 2 * PER_TABLE);
+  for (i = 0; i < 2 * PER_TABLE; i++)
+    {
+      const struct dllpath_import *imp = find (&img, names[i]);
+
+      CHECK (imp != NULL);
+      CHECK (imp && imp->kind == (i < PER_TABLE ? DLLPATH_STATIC
+                                                : DLLPATH_DELAYED));
+    }
   dllpath_free (&img);
   free (data);
 }
@@ -511,6 +583,42 @@ test_faults (void)
   expect_parse_error (FAULT_UNTERMINATED, "no name that ends inside it");
   expect_parse_error (FAULT_SLOT_PAST_END, "does not fit in its section");
   expect_parse_error (FAULT_SECTION_PTR_PAST_END, "section is truncated");
+  expect_parse_error (FAULT_NAME_TOO_LONG, "the static import descriptor at "
+                      "0x");
+  expect_parse_error (FAULT_NAME_TOO_LONG, "does not end within 65536 bytes");
+}
+
+/* The import table ends at the first descriptor with no Name or no
+   FirstThunk, as the loader reads it.  */
+static void
+test_import_table_end (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size;
+
+  current_test = "import table end";
+  fx.fault = FAULT_TERMINATOR_NAME_ONLY;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (img.n_imports == 3);
+  dllpath_free (&img);
+  free (data);
+
+  fx = standard ();
+  fx.with_section = 0;
+  fx.fault = FAULT_FIRST_THUNK_ZERO;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  /* The first static import and the delayed one: the table ends at the
+     second descriptor.  */
+  CHECK (img.n_imports == 2);
+  CHECK (img.n_imports == 2 && img.imports[0].kind == DLLPATH_STATIC
+         && img.imports[1].kind == DLLPATH_DELAYED);
+  dllpath_free (&img);
+  free (data);
 }
 
 /* A slot holds its name and then zeros, and no two slots share a byte, so
@@ -531,6 +639,37 @@ test_slot_extent (void)
   fx.n_delayed = 0;
   fx.section_slot_size = 301 + 40;
   expect_image_refused (&fx, "holds data after its name");
+}
+
+static void
+put_16 (unsigned char *data, size_t off, uint32_t value)
+{
+  data[off] = (unsigned char) value;
+  data[off + 1] = (unsigned char) (value >> 8);
+}
+
+static void
+put_32 (unsigned char *data, size_t off, uint32_t value)
+{
+  put_16 (data, off, value & 0xffff);
+  put_16 (data, off + 2, value >> 16);
+}
+
+/* dllpath_parse refuses the SIZE bytes at DATA with a message holding
+   WANT.  */
+static void
+expect_data_refused (unsigned char *data, size_t size, const char *want)
+{
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+
+  CHECK (dllpath_parse (&img, data, size, err) == -1);
+  if (!strstr (err, want))
+    {
+      fprintf (stderr, "FAIL %s: wanted \"%s\" in \"%s\"\n", current_test,
+               want, err);
+      failures++;
+    }
 }
 
 static void
@@ -989,35 +1128,177 @@ test_long_path (void)
 
 #endif
 
-/* Sections that overlap at a slot: an earlier one maps a few raw bytes of a
-   copy of the name there, a later one holds the whole slot.  The name is read
-   from the copy and the slot lies in the later section, so dllpath refuses
-   the file instead of writing a slot's worth of bytes into a copy that holds
-   a few.  Run under AddressSanitizer, a write there is an overflow.  */
+/* FileAlignment is a power of two from 512 to 65536, and data starts at a
+   multiple of it.  */
 static void
-test_overlapping_sections (void)
+test_file_alignment (void)
+{
+  static const uint32_t refused[] = { 0, 1, 0x100, 0x201, 0x300, 0x20000,
+                                      0x40000000 };
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size, pe, opt, sec, i;
+
+  current_test = "file alignment";
+  data = fixture_build (&fx, &size);
+  pe = read32 (data + 0x3c);
+  opt = pe + 24;
+  sec = opt + (size_t) (data[pe + 20] | (data[pe + 21] << 8));
+
+  CHECK (read32 (data + opt + 36) == 0x200);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  dllpath_free (&img);
+  for (i = 0; i < sizeof refused / sizeof refused[0]; i++)
+    {
+      put_32 (data, opt + 36, refused[i]);
+      expect_data_refused (data, size, "not a power of two from 512 to "
+                           "65536");
+    }
+
+  /* The largest alignment passes that check, and meets the next: the data
+     is at 0x400.  */
+  put_32 (data, opt + 36, 0x10000);
+  expect_data_refused (data, size, "section 0 has data at file offset 0x400, "
+                       "which is not a multiple of the file alignment "
+                       "0x10000");
+  put_32 (data, opt + 36, 0x200);
+
+  /* A section's data off the alignment, and a section without data, which
+     has no offset to be off it.  */
+  put_32 (data, sec + 20, 0x401);
+  expect_data_refused (data, size, "section 0 has data at file offset 0x401, "
+                       "which is not a multiple of the file alignment 0x200");
+  put_32 (data, sec + 20, 0x400);
+  put_32 (data, sec + SECTION_HEADER_SIZE + 16, 0);
+  put_32 (data, sec + SECTION_HEADER_SIZE + 20, 0x401);
+  expect_data_refused (data, size, "the .dllpath section is truncated");
+  free (data);
+}
+
+/* A slot may not lie over the headers, the raw data of the .dllpath section
+   or a table of import descriptors, terminator included.  Each layout here
+   has its slot hold a name and then zeros, as a slot does, so only where the
+   slot lies refuses it.  */
+static void
+test_slot_placement (void)
 {
   struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
   unsigned char *data;
-  size_t size;
-  char out[4096];
-  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
-                            "t-overlap.exe" };
-  const char *revert[] = { "dllpath", "--revert", "mylib.dll",
-                           "t-overlap.exe" };
+  size_t size, pe, opt, first_slot;
 
-  current_test = "overlapping sections";
-  expect_parse_error (FAULT_SECTIONS_OVERLAP,
-                      "is not where the descriptor reads its name");
+  current_test = "slot placement";
+  fx.n_statics = 1;
+  fx.n_delayed = 0;
+  fx.fault = FAULT_SLOT_ON_TERMINATOR;
+  expect_image_refused (&fx, "the slot of mylib.dll overlaps the import "
+                        "table");
+  fx.fault = FAULT_SLOT_ON_RECORD;
+  expect_image_refused (&fx, "the slot of mylib.dll overlaps the .dllpath "
+                        "section");
+  /* A slot of 8 bytes holds "a.dll" and its zeros over the two fields of
+     a descriptor that no one reads.  */
+  fx.statics = one_short;
+  fx.slot_size = 8;
+  fx.fault = FAULT_SLOT_ON_DESCRIPTOR;
+  expect_image_refused (&fx, "the slot of a.dll overlaps the import table");
+  fx.statics = two_statics;
+  fx.slot_size = 0;
+  fx.n_statics = 0;
+  fx.n_delayed = 1;
+  fx.fault = FAULT_SLOT_ON_DELAY_TERMINATOR;
+  expect_image_refused (&fx, "the slot of delayed.dll overlaps the delay "
+                        "import table");
 
-  fx.fault = FAULT_SECTIONS_OVERLAP;
+  /* The headers end where SizeOfHeaders says, and a slot may start there.  */
+  fx = standard ();
   data = fixture_build (&fx, &size);
-  CHECK (write_bytes ("t-overlap.exe", data, size) == 0);
-  CHECK (run (5, replace, out, sizeof out) == 1);
-  CHECK (file_holds ("t-overlap.exe", data, size));
-  CHECK (run (4, revert, out, sizeof out) == 1);
-  CHECK (file_holds ("t-overlap.exe", data, size));
-  remove ("t-overlap.exe");
+  pe = read32 (data + 0x3c);
+  opt = pe + 24;
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  first_slot = img.imports[0].name_off;
+  CHECK (first_slot == 0x480);
+  dllpath_free (&img);
+
+  put_32 (data, opt + 60, (uint32_t) first_slot);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  dllpath_free (&img);
+  put_32 (data, opt + 60, (uint32_t) first_slot + 1);
+  expect_data_refused (data, size, "the slot of mylib.dll overlaps the "
+                       "headers");
+  free (data);
+}
+
+/* Sections whose addresses do not ascend, or overlap, are refused: by the
+   parser, and by every operation of the command line, which then leaves the
+   file as it is.  */
+static void
+test_section_order (void)
+{
+  static const struct
+  {
+    enum fixture_fault fault;
+    const char *want;
+  } cases[] = { { FAULT_SECTIONS_DESCEND, "section 1 starts at 0x800, before "
+                                          "section 0 at 0x1000; the sections "
+                                          "ascend in address" },
+                { FAULT_SECTIONS_OVERLAP, "section 1 starts at 0x1010, inside "
+                                          "section 0, which starts at 0x1000" } };
+  size_t i;
+
+  current_test = "section order";
+  for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+      struct fixture fx = standard ();
+      unsigned char *data;
+      size_t size;
+      char out[4096];
+      const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                                "t-order.exe" };
+      const char *revert[] = { "dllpath", "--revert", "mylib.dll",
+                               "t-order.exe" };
+
+      expect_parse_error (cases[i].fault, cases[i].want);
+      fx.fault = cases[i].fault;
+      data = fixture_build (&fx, &size);
+      CHECK (write_bytes ("t-order.exe", data, size) == 0);
+      CHECK (run (5, replace, out, sizeof out) == 1);
+      CHECK (file_holds ("t-order.exe", data, size));
+      CHECK (run (4, revert, out, sizeof out) == 1);
+      CHECK (file_holds ("t-order.exe", data, size));
+      remove ("t-order.exe");
+      free (data);
+    }
+}
+
+/* A section may start where the one before it ends, and not a byte before.
+   The .dllpath section's address is nothing the parser reads, so it moves.  */
+static void
+test_section_boundary (void)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size, pe, sec, second;
+  uint32_t first_end;
+
+  current_test = "section boundary";
+  data = fixture_build (&fx, &size);
+  pe = read32 (data + 0x3c);
+  sec = pe + 24 + (size_t) (data[pe + 20] | (data[pe + 21] << 8));
+  second = sec + SECTION_HEADER_SIZE;
+  first_end = read32 (data + sec + 12) + read32 (data + sec + 8);
+
+  put_32 (data, second + 12, first_end);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  dllpath_free (&img);
+
+  put_32 (data, second + 12, first_end - 1);
+  expect_data_refused (data, size, "inside section 0");
   free (data);
 }
 
@@ -1108,6 +1389,8 @@ main (int argc, char **argv)
     return write_corpus (argv[2]);
 
   test_parse ();
+  test_entry_order ();
+  test_many_imports ();
   test_replace (0, "mylib.dll", LIB_PATH);
   test_replace (1, "mylib.dll", LIB_PATH);
   test_replace (0, "delayed.dll", DELAYED_PATH);
@@ -1122,6 +1405,7 @@ main (int argc, char **argv)
   test_checksum_kept_zero ();
   test_faults ();
   test_slot_extent ();
+  test_import_table_end ();
   test_not_pe ();
   test_cli ();
   test_cli_writes ();
@@ -1131,7 +1415,10 @@ main (int argc, char **argv)
 #else
   test_cli_no_op_writes ();
 #endif
-  test_overlapping_sections ();
+  test_file_alignment ();
+  test_slot_placement ();
+  test_section_order ();
+  test_section_boundary ();
   test_mutations ();
 
   if (failures)
