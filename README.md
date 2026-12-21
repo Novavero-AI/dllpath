@@ -27,9 +27,12 @@ linked, and dllpath fills it in afterwards.
 3. Windows then loads each DLL from the path the program names: from any
    directory, and through a link to the program.
 
-A file linked without the section has no slots. `--list` shows its imports
-with `none` for the slot, and `--replace` and `--revert` refuse it, exit 1 and
-write nothing.
+## What it needs
+
+A program linked with `--enable-dllpath-section`, an option of a GNU ld that
+carries the change credited below. A file linked without the section has no
+slots. `--list` shows its imports with `none` for the slot, and `--replace`
+and `--revert` refuse it, exit 1 and write nothing.
 
 ## Usage
 
@@ -55,11 +58,12 @@ terminating NUL. Its parts are separated by `/` or `\`, in any mix, and
 written with `\` only (`C:/nix/store/x/bin/hello.dll` is written as
 `C:\nix\store\x\bin\hello.dll`). dllpath refuses a path with a `.` or `..`
 part, a part that ends in a period or a space (Windows drops it), two
-separators in a row, or a separator at its end, and the `\\?\` prefix, which no path within the loader's limit needs. It refuses a relative
-path, and one rooted on the current drive (`\nix\store\...`): Windows
-resolves those against the current directory or drive of the process, not
-the directory of the program, so the DLL a program loaded would depend on
-where it was started from.
+separators in a row, or a separator at its end, and the `\\?\` prefix, which
+no path within the loader's limit needs. It refuses a relative path, and one
+rooted on the current drive (`\nix\store\...`): Windows resolves those
+against the current directory or drive of the process, not the directory of
+the program, so the DLL a program loaded would depend on where it was started
+from.
 
 `--revert NAME`, repeatable, writes back the name the import was linked
 with, in the linker's spelling, undoing any path. Once every import is
@@ -74,13 +78,14 @@ reverted, the file is byte for byte what the linker wrote. `--replace` and
 
 dllpath refuses the whole file, changing nothing, if any `--replace` or
 `--revert` cannot be done, refuses a signed file (sign after dllpath), and
-refuses a file larger than 2 GiB, which no PE image is. It
-opens the file for writing only if a byte changes, and writes only the bytes
-that changed, so an operation that finds its slot as it would write it
-succeeds on a read-only file. The PE checksum is set to the file's whenever
-its field is not zero, so a stale one is repaired even where no slot changes.
-[docs/reference/dllpath-section.md](docs/reference/dllpath-section.md) describes the section and
-what dllpath checks before it writes.
+refuses a file larger than 2 GiB, which no PE image is. It opens the file for
+writing only if a byte changes, and writes only the bytes that changed, so an
+operation that finds its slot as it would write it succeeds on a read-only
+file. The PE checksum is set to the file's whenever its field is not zero, so
+a stale one is repaired even where no slot changes.
+
+[The `.dllpath` section](docs/reference/dllpath-section.md) describes the
+section and what dllpath checks before it writes.
 
 ## Building
 
@@ -90,6 +95,8 @@ starts at `wmain`, as MinGW calls it with `-municode`; `EXEEXT` and
 `UNICODE_FLAGS` replace the extension and that flag for another toolchain.
 `make check` builds and runs the program and its tests. `make fuzz` builds a
 libFuzzer target with clang.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) lists the checks a change passes.
 
 ## Credits
 
