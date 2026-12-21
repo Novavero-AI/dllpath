@@ -28,25 +28,63 @@ The first `n_static` entries describe descriptors of the import table
 describe those of the delay import table (`ImgDelayDescr`, data directory 13).
 The entries may be in any order within each group.
 
+A slot is `slot_size` bytes: the name the DLL was linked as, a NUL, and zeros
+to the end of the slot. The linker fills each slot's bytes after the name with
+zeros, and dllpath checks that they are zero. A path dllpath writes is
+followed by zeros in the same way.
+
+## The tables
+
+The delay import table ends at the first descriptor whose `rvaDLLName` is
+zero. A delay import descriptor of a 32-bit image whose `grAttrs` bit 0
+(`dlattrRva`) is clear holds virtual addresses, which dllpath converts to RVAs
+with the image base. A descriptor of a 64-bit image holds RVAs whether or not
+the bit is set, since 32 bits cannot hold an address there.
+
 ## What dllpath checks
 
 Before it reads or writes a slot, dllpath checks the following, and refuses
-the file, naming what is wrong, if any check fails:
+the file, naming what is wrong, if any check fails.
 
+The image:
+
+- It starts with an MZ header and holds a PE signature at the offset the
+  header gives, a PE32 or PE32+ optional header with its fixed fields, and
+  the whole section table.
+- At most one section is named `.dllpath`.
+
+The tables:
+
+- Each table ends within 65536 descriptors, and each of its descriptors lies
+  in one section.
+- Each descriptor's DLL name lies in one section, is not empty, holds no
+  control character (a byte below 0x20 or 0x7f) and ends with a NUL inside
+  the section.
+- A delay import descriptor of a 32-bit image that holds virtual addresses
+  names one at or above the image base.
+
+The section:
+
+- It holds its 16-byte header and its entries and names: `n_static` and
+  `n_delayed` fit in what it holds, and each entry has a name that is not
+  empty, holds no control character and ends with a NUL.
 - `version` is 3 and `slot_size` is between 2 and 65536.
 - Each entry's `desc_rva` is a descriptor of its table, and that descriptor's
   name RVA is the entry's `slot_rva`. No descriptor has two entries.
 - Every descriptor of both tables has an entry, so no DLL keeps a name that
   has no room for a path.
-- All `slot_size` bytes of each slot lie inside one section's raw data.
+
+The slots:
+
+- All `slot_size` bytes of each slot lie inside the part of one section that
+  comes from the file: the smaller of the section's `VirtualSize` and
+  `SizeOfRawData` (`SizeOfRawData` where `VirtualSize` is zero), and not past
+  the end of the file. Sections that overlap at a slot are refused.
 - Each slot holds a NUL-terminated name that is the entry's name or an
   absolute path, with a drive letter, ending in it, compared without regard
-  to case.
+  to case. Every byte after the NUL is zero.
+- No two slots share a byte.
 
-## Version history
-
-- **2** (fixPath): `version`, `slot_size`, `n_static`, `n_delayed`, the names,
-  and a URL. It recorded no addresses, so a rewriter had to pair names with
-  descriptors by their order.
-- **3** (dllpath): each slot's address and its descriptor's address are
-  recorded, and the URL is gone.
+A write is refused, changing nothing, for a signed file (a certificate table
+with a size), for a name no import has, and for a name whose imports have no
+slot because the file has no `.dllpath` section.

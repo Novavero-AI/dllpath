@@ -6,10 +6,8 @@ It is the Windows counterpart of an ELF RUNPATH or a Mach-O install name, for
 package managers that keep each package in a store path of its own, as Nix
 does.
 
-dllpath is being built. Its design is specified in
-[Novavero-AI/nova-pkgs#16](https://github.com/Novavero-AI/nova-pkgs/issues/16),
-and nova-pkgs, the package set of [nova-nix](https://github.com/Novavero-AI/nova-nix),
-runs it on every Windows program it builds.
+A package set's fixup phase runs it on each program and DLL a build
+produces.
 
 ## How it works
 
@@ -23,13 +21,15 @@ linked, and dllpath fills it in afterwards.
    static and delay-loaded, to a fixed size (`--dllpath-size=N`, 301 bytes by
    default) and records each slot in a `.dllpath` section.
 2. dllpath reads the program's import and delay import tables, overwrites each
-   slot with the DLL's absolute path, and updates the PE checksum. Nothing
-   moves and no other byte changes, so a rewrite is reproducible.
+   slot with the DLL's absolute path, and updates the PE checksum if its field
+   is not zero, as it is where the linker wrote one. Nothing moves and no
+   other byte changes, so a rewrite is reproducible.
 3. Windows then loads each DLL from the path the program names: from any
    directory, and through a link to the program.
 
-A file linked without the section is left as it is.
-
+A file linked without the section has no slots. `--list` shows its imports
+with `none` for the slot, and `--replace` and `--revert` refuse it, exit 1 and
+write nothing.
 
 ## Usage
 
@@ -50,31 +50,40 @@ linked as, and the name it holds now, separated by tabs.
 `--replace NAME PATH`, repeatable, writes PATH into the slot of each import
 linked as NAME. PATH must be absolute with a drive letter (optionally with
 the `\\?\` prefix), end in NAME, fit the slot and stay within the loader's
-limit; slashes are written as backslashes. dllpath refuses a relative path,
-and one rooted on the current drive (`\nix\store\...`): Windows resolves
-those against the current directory or drive of the process, not the
-directory of the program, so the DLL a program loaded would depend on where
-it was started from.
+limit of 260 bytes with the terminating NUL; slashes are written as
+backslashes. dllpath refuses a relative path, and one rooted on the current
+drive (`\nix\store\...`): Windows resolves those against the current
+directory or drive of the process, not the directory of the program, so the
+DLL a program loaded would depend on where it was started from.
 
 `--revert NAME`, repeatable, writes back the name the import was linked
-with, in the linker's spelling, undoing any path, and the checksum is
-updated. Once every import is reverted, the file is byte for byte what the
-linker wrote. `--replace` and `--revert` may be mixed in one call.
+with, in the linker's spelling, undoing any path. Once every import is
+reverted, the file is byte for byte what the linker wrote. `--replace` and
+`--revert` may be mixed in one call, naming each DLL once.
 
 ```console
 > dllpath --revert hello.dll hello.exe
 ```
 
+`--` ends the options, so a FILE may be named like one.
+
 dllpath refuses the whole file, changing nothing, if any `--replace` or
-`--revert` cannot be done, and refuses a signed file: sign after dllpath.
-[FORMAT.md](FORMAT.md) describes the section and what dllpath checks before
-it writes.
+`--revert` cannot be done, refuses a signed file (sign after dllpath), and
+refuses a file larger than 2 GiB, which no PE image is. It
+opens the file for writing only if an operation changes a byte, and writes
+only the bytes that changed, so an operation that finds its slot as it would
+write it succeeds on a read-only file.
+[docs/reference/dllpath-section.md](docs/reference/dllpath-section.md) describes the section and
+what dllpath checks before it writes.
 
 ## Building
 
-`make`, `make check` and `make install PREFIX=...` with any C99 compiler;
-set `EXEEXT=.exe` for Windows where the environment does not set
-`OS=Windows_NT`. `make fuzz` builds a libFuzzer target with clang.
+`make`, `make check` and `make install PREFIX=...` with any C99 compiler.
+A mingw-w64 compiler, recognised by its target, builds `dllpath.exe`, which
+starts at `wmain`, as MinGW calls it with `-municode`; `EXEEXT` and
+`UNICODE_FLAGS` replace the extension and that flag for another toolchain.
+`make check` builds and runs the program and its tests. `make fuzz` builds a
+libFuzzer target with clang.
 
 ## Credits
 
