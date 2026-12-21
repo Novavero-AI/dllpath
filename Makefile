@@ -10,6 +10,9 @@ CFLAGS ?= -O2
 PREFIX ?= /usr/local
 ifeq ($(OS),Windows_NT)
 EXEEXT ?= .exe
+# The program starts at wmain, which MinGW's startup code calls only with
+# -municode.  Set UNICODE_FLAGS for a toolchain that starts wmain otherwise.
+UNICODE_FLAGS ?= -municode
 endif
 
 WARNINGS = -std=c99 -pedantic -Wall -Wextra -Wshadow -Wstrict-prototypes \
@@ -26,7 +29,7 @@ HEADERS = src/pe.h src/cli.h
 all: dllpath$(EXEEXT)
 
 dllpath$(EXEEXT): src/main.c $(LIB_SRC) $(HEADERS)
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ src/main.c $(LIB_SRC)
+	$(CC) $(ALL_CFLAGS) $(UNICODE_FLAGS) $(LDFLAGS) -o $@ src/main.c $(LIB_SRC)
 
 test-dllpath$(EXEEXT): tests/test.c tests/fixture.c tests/fixture.h $(LIB_SRC) $(HEADERS)
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ tests/test.c tests/fixture.c $(LIB_SRC)

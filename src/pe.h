@@ -50,6 +50,10 @@ struct dllpath_image
   size_t n_imports;
 };
 
+/* Whether A and B are the same DLL name: equal without regard to ASCII case,
+   as the loader compares them.  */
+int dllpath_name_equal (const char *a, const char *b);
+
 /* Parse SIZE bytes at DATA, which stay the caller's and must outlive IMG.
    Return 0, or -1 with a message in ERR.  */
 int dllpath_parse (struct dllpath_image *img, unsigned char *data,

@@ -17,7 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <wchar.h>
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -662,6 +665,16 @@ test_cli (void)
   const char *dangling_revert[] = { "dllpath", "--revert" };
   const char *missing[] = { "dllpath", "--list", "t-absent.exe" };
   const char *directory[] = { "dllpath", "--list", "." };
+  const char *ended[] = { "dllpath", "--list", "--", "--t-odd.exe" };
+  const char *unended[] = { "dllpath", "--list", "--t-odd.exe" };
+  const char *no_file[] = { "dllpath", "--list", "--" };
+  const char *two_files[] = { "dllpath", "--list", "--", "--list",
+                              "t-cli.exe" };
+  const char *twice[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                          "--replace", "MYLIB.DLL",
+                          "C:\\x\\MYLIB.DLL", "t-cli.exe" };
+  const char *twice_revert[] = { "dllpath", "--revert", "mylib.dll",
+                                 "--revert", "mylib.dll", "t-cli.exe" };
 
   current_test = "command line";
   data = fixture_build (&fx, &size);
@@ -708,7 +721,11 @@ test_cli (void)
     remove ("t-unwritable.txt");
   }
 
+  /* A file with no operation is a usage error, and the synopsis says an
+     operation is required.  */
   CHECK (run (2, none, out, sizeof out) == 2);
+  CHECK (strstr (run_err, "dllpath (--replace NAME PATH | --revert NAME)... "
+                          "FILE") != NULL);
   CHECK (run (6, both, out, sizeof out) == 2);
   CHECK (run (3, dangling, out, sizeof out) == 2);
   CHECK (run (2, dangling_revert, out, sizeof out) == 2);
@@ -719,6 +736,23 @@ test_cli (void)
   /* A directory is no file to read.  */
   CHECK (run (3, directory, out, sizeof out) == 1);
   CHECK (strstr (run_err, "dllpath: .: ") != NULL);
+
+  /* -- ends the options, so a file may be named like one.  */
+  CHECK (write_bytes ("--t-odd.exe", data, size) == 0);
+  CHECK (run (4, ended, out, sizeof out) == 0);
+  CHECK (strncmp (out, "section\t3\t301\n", 13) == 0);
+  CHECK (run (3, unended, out, sizeof out) == 2);
+  CHECK (strstr (run_err, "unknown option --t-odd.exe") != NULL);
+  CHECK (run (3, no_file, out, sizeof out) == 2);
+  CHECK (run (5, two_files, out, sizeof out) == 2);
+  remove ("--t-odd.exe");
+
+  /* One operation to a DLL, however its name is spelled.  */
+  CHECK (run (8, twice, out, sizeof out) == 2);
+  CHECK (strstr (run_err, "MYLIB.DLL is named by two operations") != NULL);
+  CHECK (run (6, twice_revert, out, sizeof out) == 2);
+  CHECK (strstr (run_err, "mylib.dll is named by two operations") != NULL);
+  CHECK (file_holds ("t-cli.exe", data, size));
 
   remove ("t-cli.exe");
   free (data);
@@ -760,8 +794,7 @@ mtime_of (const char *path)
 }
 #endif
 
-/* What the command line writes: nothing, when an operation fails or changes
-   no byte, and otherwise what changed.  */
+/* What the command line writes: nothing, when an operation fails.  */
 static void
 test_cli_writes (void)
 {
@@ -769,10 +802,6 @@ test_cli_writes (void)
   unsigned char *data;
   size_t size;
   char out[4096];
-  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
-                            "t-writes.exe" };
-  const char *revert[] = { "dllpath", "--revert", "mylib.dll",
-                           "t-writes.exe" };
   const char *bad_second[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
                                "--revert", "absent.dll", "t-writes.exe" };
   const char *bad_path[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
@@ -789,27 +818,6 @@ test_cli_writes (void)
   CHECK (file_holds ("t-writes.exe", data, size));
   CHECK (run (8, bad_path, out, sizeof out) == 1);
   CHECK (file_holds ("t-writes.exe", data, size));
-
-#ifndef _WIN32
-  /* Reverting a file that holds the linker's names changes no byte, so the
-     file is not opened for writing: it succeeds on a read-only file and
-     leaves its modification time alone.  */
-  set_mtime ("t-writes.exe", OLD_MTIME);
-  set_mode ("t-writes.exe", 0444);
-  CHECK (run (4, revert, out, sizeof out) == 0);
-  CHECK (file_holds ("t-writes.exe", data, size));
-  CHECK (mtime_of ("t-writes.exe") == OLD_MTIME);
-
-  /* So does a --replace that writes what the slot holds.  */
-  set_mode ("t-writes.exe", 0644);
-  CHECK (run (5, replace, out, sizeof out) == 0);
-  CHECK (!file_holds ("t-writes.exe", data, size));
-  set_mtime ("t-writes.exe", OLD_MTIME);
-  set_mode ("t-writes.exe", 0444);
-  CHECK (run (5, replace, out, sizeof out) == 0);
-  CHECK (mtime_of ("t-writes.exe") == OLD_MTIME);
-  set_mode ("t-writes.exe", 0644);
-#endif
   remove ("t-writes.exe");
   free (data);
 }
@@ -860,6 +868,126 @@ test_cli_file_sizes (void)
       free (data);
     }
 }
+
+#ifndef _WIN32
+
+/* Reverting a file that holds the linker's names changes no byte, so the
+   file is not opened for writing: it succeeds on a read-only file and leaves
+   its modification time alone.  So does a --replace that writes what the slot
+   holds.  */
+static void
+test_cli_no_op_writes (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *data;
+  size_t size;
+  char out[4096];
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            "t-noop.exe" };
+  const char *revert[] = { "dllpath", "--revert", "mylib.dll", "t-noop.exe" };
+
+  current_test = "command line no-op writes";
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-noop.exe", data, size) == 0);
+
+  set_mtime ("t-noop.exe", OLD_MTIME);
+  set_mode ("t-noop.exe", 0444);
+  CHECK (run (4, revert, out, sizeof out) == 0);
+  CHECK (file_holds ("t-noop.exe", data, size));
+  CHECK (mtime_of ("t-noop.exe") == OLD_MTIME);
+
+  set_mode ("t-noop.exe", 0644);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (!file_holds ("t-noop.exe", data, size));
+  set_mtime ("t-noop.exe", OLD_MTIME);
+  set_mode ("t-noop.exe", 0444);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (mtime_of ("t-noop.exe") == OLD_MTIME);
+
+  set_mode ("t-noop.exe", 0644);
+  remove ("t-noop.exe");
+  free (data);
+}
+
+#endif
+
+#ifdef _WIN32
+
+/* A file below directories whose names are DEEP_NAME_LENGTH characters, DEEP_
+   LEVELS of them: past MAX_PATH, so it opens only through the \\?\ prefix.  */
+#define DEEP_LEVELS 3
+#define DEEP_NAME_LENGTH 90
+#define DEEP_PATH_SIZE 1024
+
+static void
+test_long_path (void)
+{
+  struct fixture fx = standard ();
+  wchar_t cwd[MAX_PATH], level[DEEP_NAME_LENGTH + 1];
+  wchar_t dirs[DEEP_LEVELS][DEEP_PATH_SIZE], file[DEEP_PATH_SIZE];
+  char relative[DEEP_LEVELS * (DEEP_NAME_LENGTH + 1) + 8];
+  char prefixed[3 * DEEP_PATH_SIZE];
+  const char *list[] = { "dllpath", "--list", relative };
+  const char *list_prefixed[] = { "dllpath", "--list", prefixed };
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            relative };
+  unsigned char *data;
+  size_t size, i;
+  DWORD cwd_length;
+  FILE *f;
+  char out[4096];
+
+  current_test = "long path";
+  cwd_length = GetCurrentDirectoryW (MAX_PATH, cwd);
+  CHECK (cwd_length > 0 && cwd_length < MAX_PATH);
+  if (cwd_length == 0 || cwd_length >= MAX_PATH)
+    return;
+  for (i = 0; i < DEEP_NAME_LENGTH; i++)
+    level[i] = L'a';
+  level[DEEP_NAME_LENGTH] = 0;
+  memset (relative, 0, sizeof relative);
+  for (i = 0; i < DEEP_LEVELS; i++)
+    {
+      wcscpy (dirs[i], i ? dirs[i - 1] : L"\\\\?\\");
+      if (i == 0)
+        wcscat (dirs[0], cwd);
+      wcscat (dirs[i], L"\\");
+      wcscat (dirs[i], level);
+      CHECK (CreateDirectoryW (dirs[i], NULL));
+      memset (relative + strlen (relative), 'a', DEEP_NAME_LENGTH);
+      strcat (relative, "\\");
+    }
+  strcat (relative, "t.exe");
+  wcscpy (file, dirs[DEEP_LEVELS - 1]);
+  wcscat (file, L"\\t.exe");
+
+  data = fixture_build (&fx, &size);
+  f = _wfopen (file, L"wb");
+  CHECK (f != NULL);
+  if (f)
+    {
+      CHECK (fwrite (data, 1, size, f) == size);
+      fclose (f);
+    }
+  CHECK (run (3, list, out, sizeof out) == 0);
+  CHECK (strncmp (out, "section\t3\t301\n", 13) == 0);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (run (3, list, out, sizeof out) == 0);
+  CHECK (strstr (out, LIB_PATH) != NULL);
+
+  /* A name that has the \\?\ prefix opens as it is, with no second one.  */
+  CHECK (WideCharToMultiByte (CP_UTF8, 0, file, -1, prefixed,
+                              (int) sizeof prefixed, NULL, NULL) > 0);
+  CHECK (run (3, list_prefixed, out, sizeof out) == 0);
+  CHECK (strncmp (out, "section\t3\t301\n", 13) == 0);
+
+  DeleteFileW (file);
+  for (i = DEEP_LEVELS; i > 0; i--)
+    RemoveDirectoryW (dirs[i - 1]);
+  free (data);
+}
+
+#endif
 
 /* Sections that overlap at a slot: an earlier one maps a few raw bytes of a
    copy of the name there, a later one holds the whole slot.  The name is read
@@ -998,6 +1126,11 @@ main (int argc, char **argv)
   test_cli ();
   test_cli_writes ();
   test_cli_file_sizes ();
+#ifdef _WIN32
+  test_long_path ();
+#else
+  test_cli_no_op_writes ();
+#endif
   test_overlapping_sections ();
   test_mutations ();
 
