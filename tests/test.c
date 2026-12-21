@@ -3,13 +3,26 @@
 
    SPDX-License-Identifier: Apache-2.0 */
 
+/* chmod, utime and stat, which the tests of what the command line writes
+   use, are POSIX.  */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "../src/cli.h"
 #include "../src/pe.h"
 #include "fixture.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <utime.h>
+#endif
 
 static int failures;
 static const char *current_test;
@@ -561,28 +574,53 @@ open_scratch (const char *path)
   return f;
 }
 
-/* Run the command line with ARGV, and return its exit status with its
-   output in OUT.  */
-static int
-run (int argc, const char **argv, char *out, size_t out_size)
-{
-  FILE *o = open_scratch ("t-out.txt"), *e = open_scratch ("t-err.txt");
-  size_t n = 0;
-  int rc;
+/* What the last run of the command line wrote to its error stream.  */
+static char run_err[4096];
 
-  rc = dllpath_cli (argc, argv, o, e);
-  if (fseek (o, 0, SEEK_SET) != 0)
+/* Read the scratch file F from its start into BUF, which holds SIZE bytes,
+   as a string.  */
+static void
+read_back (FILE *f, char *buf, size_t size)
+{
+  size_t n = 0;
+
+  if (fseek (f, 0, SEEK_SET) != 0)
     {
       fprintf (stderr, "FAIL %s: cannot rewind the output\n", current_test);
       failures++;
     }
   else
-    n = fread (out, 1, out_size - 1, o);
-  out[n] = 0;
-  fclose (o);
+    n = fread (buf, 1, size - 1, f);
+  buf[n] = 0;
+}
+
+/* Run the command line with ARGV, writing its output to O, and return its
+   exit status with its error messages in run_err.  */
+static int
+run_to (FILE *o, int argc, const char **argv)
+{
+  FILE *e = open_scratch ("t-err.txt");
+  int rc;
+
+  rc = dllpath_cli (argc, argv, o, e);
+  read_back (e, run_err, sizeof run_err);
   fclose (e);
-  remove ("t-out.txt");
   remove ("t-err.txt");
+  return rc;
+}
+
+/* Run the command line with ARGV, and return its exit status with its
+   output in OUT and its error messages in run_err.  */
+static int
+run (int argc, const char **argv, char *out, size_t out_size)
+{
+  FILE *o = open_scratch ("t-out.txt");
+  int rc;
+
+  rc = run_to (o, argc, argv);
+  read_back (o, out, out_size);
+  fclose (o);
+  remove ("t-out.txt");
   return rc;
 }
 
@@ -623,6 +661,7 @@ test_cli (void)
   const char *dangling[] = { "dllpath", "--replace", "a.dll" };
   const char *dangling_revert[] = { "dllpath", "--revert" };
   const char *missing[] = { "dllpath", "--list", "t-absent.exe" };
+  const char *directory[] = { "dllpath", "--list", "." };
 
   current_test = "command line";
   data = fixture_build (&fx, &size);
@@ -650,14 +689,176 @@ test_cli (void)
   CHECK (run (6, revert, out, sizeof out) == 0);
   CHECK (file_holds ("t-cli.exe", data, size));
 
+  /* A listing that cannot be written is an error.  A stream opened for
+     reading fails every write, on the C libraries dllpath builds with.  */
+  {
+    FILE *unwritable;
+
+    CHECK (write_bytes ("t-unwritable.txt", (const unsigned char *) "x", 1)
+           == 0);
+    unwritable = fopen ("t-unwritable.txt", "rb");
+    CHECK (unwritable != NULL);
+    if (unwritable)
+      {
+        CHECK (run_to (unwritable, 3, list) == 1);
+        CHECK (strstr (run_err, "cannot write the listing") != NULL);
+        CHECK (strstr (run_err, "t-cli.exe") != NULL);
+        fclose (unwritable);
+      }
+    remove ("t-unwritable.txt");
+  }
+
   CHECK (run (2, none, out, sizeof out) == 2);
   CHECK (run (6, both, out, sizeof out) == 2);
   CHECK (run (3, dangling, out, sizeof out) == 2);
   CHECK (run (2, dangling_revert, out, sizeof out) == 2);
   CHECK (run (3, missing, out, sizeof out) == 1);
+  /* An I/O error names the file and says why.  */
+  CHECK (strstr (run_err, "t-absent.exe") != NULL);
+  CHECK (strstr (run_err, strerror (ENOENT)) != NULL);
+  /* A directory is no file to read.  */
+  CHECK (run (3, directory, out, sizeof out) == 1);
+  CHECK (strstr (run_err, "dllpath: .: ") != NULL);
 
   remove ("t-cli.exe");
   free (data);
+}
+
+#ifndef _WIN32
+/* The modification time the tests give a file, long before any test runs, so
+   that a write shows in it.  */
+#define OLD_MTIME ((time_t) 1000000000)
+
+static void
+set_mode (const char *path, mode_t mode)
+{
+  CHECK (chmod (path, mode) == 0);
+}
+
+static void
+set_mtime (const char *path, time_t when)
+{
+  struct utimbuf times;
+
+  times.actime = when;
+  times.modtime = when;
+  CHECK (utime (path, &times) == 0);
+}
+
+static time_t
+mtime_of (const char *path)
+{
+  struct stat st;
+
+  if (stat (path, &st) != 0)
+    {
+      fprintf (stderr, "FAIL %s: cannot stat %s\n", current_test, path);
+      failures++;
+      return 0;
+    }
+  return st.st_mtime;
+}
+#endif
+
+/* What the command line writes: nothing, when an operation fails or changes
+   no byte, and otherwise what changed.  */
+static void
+test_cli_writes (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *data;
+  size_t size;
+  char out[4096];
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            "t-writes.exe" };
+  const char *revert[] = { "dllpath", "--revert", "mylib.dll",
+                           "t-writes.exe" };
+  const char *bad_second[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                               "--revert", "absent.dll", "t-writes.exe" };
+  const char *bad_path[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                             "--replace", "delayed.dll", "delayed.dll",
+                             "t-writes.exe" };
+
+  current_test = "command line writes";
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-writes.exe", data, size) == 0);
+
+  /* An operation that fails after one that succeeded leaves the file as it
+     was.  */
+  CHECK (run (7, bad_second, out, sizeof out) == 1);
+  CHECK (file_holds ("t-writes.exe", data, size));
+  CHECK (run (8, bad_path, out, sizeof out) == 1);
+  CHECK (file_holds ("t-writes.exe", data, size));
+
+#ifndef _WIN32
+  /* Reverting a file that holds the linker's names changes no byte, so the
+     file is not opened for writing: it succeeds on a read-only file and
+     leaves its modification time alone.  */
+  set_mtime ("t-writes.exe", OLD_MTIME);
+  set_mode ("t-writes.exe", 0444);
+  CHECK (run (4, revert, out, sizeof out) == 0);
+  CHECK (file_holds ("t-writes.exe", data, size));
+  CHECK (mtime_of ("t-writes.exe") == OLD_MTIME);
+
+  /* So does a --replace that writes what the slot holds.  */
+  set_mode ("t-writes.exe", 0644);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (!file_holds ("t-writes.exe", data, size));
+  set_mtime ("t-writes.exe", OLD_MTIME);
+  set_mode ("t-writes.exe", 0444);
+  CHECK (run (5, replace, out, sizeof out) == 0);
+  CHECK (mtime_of ("t-writes.exe") == OLD_MTIME);
+  set_mode ("t-writes.exe", 0644);
+#endif
+  remove ("t-writes.exe");
+  free (data);
+}
+
+/* A file is read whole whatever its size: before the reader's buffer fills,
+   as it does, and after it grows.  The bytes after the last section, which
+   the checksum covers, are what shows a file read short.  */
+static void
+test_cli_file_sizes (void)
+{
+  static const size_t sizes[] = { 0, 65535, 65536, 65537, 131072, 131073,
+                                  300000 };
+  size_t i;
+
+  current_test = "command line file sizes";
+  for (i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+    {
+      struct fixture fx = standard ();
+      struct dllpath_image img;
+      unsigned char *data, *padded, *want;
+      size_t size, total, k;
+      char out[4096], err[DLLPATH_ERROR_SIZE];
+      const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                                "t-size.exe" };
+
+      data = fixture_build (&fx, &size);
+      total = sizes[i] > size ? sizes[i] : size;
+      padded = xmalloc (total);
+      want = xmalloc (total + 1);
+      memcpy (padded, data, size);
+      for (k = size; k < total; k++)
+        padded[k] = (unsigned char) (k * 7 + 1);
+      memcpy (want, padded, total);
+
+      /* What the library makes of the same bytes is what the file must hold
+         afterwards.  */
+      CHECK (dllpath_parse (&img, want, total, err) == 0);
+      CHECK (dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1);
+      dllpath_finish (&img);
+      dllpath_free (&img);
+
+      CHECK (write_bytes ("t-size.exe", padded, total) == 0);
+      CHECK (run (5, replace, out, sizeof out) == 0);
+      CHECK (file_holds ("t-size.exe", want, total));
+      remove ("t-size.exe");
+      free (want);
+      free (padded);
+      free (data);
+    }
 }
 
 /* Sections that overlap at a slot: an earlier one maps a few raw bytes of a
@@ -795,6 +996,8 @@ main (int argc, char **argv)
   test_slot_extent ();
   test_not_pe ();
   test_cli ();
+  test_cli_writes ();
+  test_cli_file_sizes ();
   test_overlapping_sections ();
   test_mutations ();
 
