@@ -35,11 +35,13 @@ followed by zeros in the same way.
 
 ## The tables
 
-The delay import table ends at the first descriptor whose `rvaDLLName` is
-zero. A delay import descriptor of a 32-bit image whose `grAttrs` bit 0
-(`dlattrRva`) is clear holds virtual addresses, which dllpath converts to RVAs
-with the image base. A descriptor of a 64-bit image holds RVAs whether or not
-the bit is set, since 32 bits cannot hold an address there.
+The import table ends at the first descriptor whose `Name` or `FirstThunk` is
+zero, as the Windows loader reads it. The delay import table ends at the first
+descriptor whose `rvaDLLName` is zero. A delay import descriptor of a 32-bit
+image whose `grAttrs` bit 0 (`dlattrRva`) is clear holds virtual addresses,
+which dllpath converts to RVAs with the image base. A descriptor of a 64-bit
+image holds RVAs whether or not the bit is set, since 32 bits cannot hold an
+address there.
 
 ## What dllpath checks
 
@@ -51,15 +53,24 @@ The image:
 - It starts with an MZ header and holds a PE signature at the offset the
   header gives, a PE32 or PE32+ optional header with its fixed fields, and
   the whole section table.
+- It has at most 96 sections, the limit Microsoft's PE format documentation
+  gives for the Windows loader. The
+  sections ascend in address and none starts inside the one before it, which
+  holds the addresses from its start for its `VirtualSize` (`SizeOfRawData`
+  where that is zero), so that an address is in one section only.
+- `FileAlignment` is a power of two from 512 to 65536, and the file offset
+  of each section's data (`PointerToRawData`) is a multiple of it, for each
+  section that has data, as the PE format requires. A loader that rounds an
+  offset down would read other bytes than dllpath does.
 - At most one section is named `.dllpath`.
 
 The tables:
 
-- Each table ends within 65536 descriptors, and each of its descriptors lies
+- Each table ends within 4096 descriptors, and each of its descriptors lies
   in one section.
 - Each descriptor's DLL name lies in one section, is not empty, holds no
   control character (a byte below 0x20 or 0x7f) and ends with a NUL inside
-  the section.
+  the section and within 65536 bytes.
 - A delay import descriptor of a 32-bit image that holds virtual addresses
   names one at or above the image base.
 
@@ -79,11 +90,21 @@ The slots:
 - All `slot_size` bytes of each slot lie inside the part of one section that
   comes from the file: the smaller of the section's `VirtualSize` and
   `SizeOfRawData` (`SizeOfRawData` where `VirtualSize` is zero), and not past
-  the end of the file. Sections that overlap at a slot are refused.
+  the end of the file.
 - Each slot holds a NUL-terminated name that is the entry's name or an
   absolute path, with a drive letter, ending in it, compared without regard
   to case. Every byte after the NUL is zero.
 - No two slots share a byte.
+- No slot touches the headers (every byte below `SizeOfHeaders`, or below the
+  end of the section table where that is later), the raw data of the
+  `.dllpath` section, or a table of import descriptors: the descriptors of
+  the import table and of the delay import table, and the descriptor that
+  ends each.
+
+The linker places each slot in the import names area. dllpath does not know
+what the bytes around a slot mean, so the parts above are the only ones it
+protects, and a write changes only the bytes of its slot and the checksum
+field.
 
 A write is refused, changing nothing, for a signed file (a certificate table
 with a size), for a name no import has, and for a name whose imports have no
