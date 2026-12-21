@@ -1,5 +1,6 @@
 /* dllpath: read a PE image's import tables and its .dllpath section, and
-   write a DLL's path into its slot.  FORMAT.md describes the section.
+   write a DLL's path into its slot.  docs/reference/dllpath-section.md describes the
+   section.
 
    SPDX-License-Identifier: Apache-2.0 */
 
