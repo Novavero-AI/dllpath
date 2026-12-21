@@ -10,6 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <wchar.h>
+#include <windows.h>
+#endif
+
 #ifndef DLLPATH_VERSION
 #define DLLPATH_VERSION "0.1.0"
 #endif
@@ -25,7 +30,7 @@
 
 static const char usage_text[] =
   "Usage: dllpath --list FILE\n"
-  "       dllpath [--replace NAME PATH | --revert NAME]... FILE\n"
+  "       dllpath (--replace NAME PATH | --revert NAME)... FILE\n"
   "\n"
   "Write the absolute path of each DLL a PE file imports into the slot its\n"
   "linker reserved for the name (GNU ld --enable-dllpath-section).\n"
@@ -41,8 +46,12 @@ static const char usage_text[] =
   "  --revert NAME      write back the name each import linked as NAME was\n"
   "                     linked with, undoing any path; reverting every\n"
   "                     import gives back the bytes the linker wrote\n"
+  "  --                 end the options: the next argument is FILE\n"
   "  --help             print this text\n"
-  "  --version          print dllpath's version\n";
+  "  --version          print dllpath's version\n"
+  "\n"
+  "Each NAME is named by one --replace or --revert only.  If any cannot be\n"
+  "done, FILE is left as it is, and FILE is written only if a byte changes.\n";
 
 /* The most characters of a reason an open reports.  */
 #define REASON_SIZE 256
@@ -53,6 +62,192 @@ give_reason (char *why, const char *text)
 {
   snprintf (why, REASON_SIZE, "%s", text);
 }
+
+#ifdef _WIN32
+
+/* Write into WHY the system's message for the Windows error CODE.  */
+static void
+give_system_reason (char *why, DWORD code)
+{
+  DWORD length = FormatMessageA (FORMAT_MESSAGE_FROM_SYSTEM
+                                   | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                 NULL, code, 0, why, REASON_SIZE, NULL);
+
+  /* A message ends in a period and a line break.  */
+  while (length > 0
+         && strchr (".\r\n ", why[length - 1]) != NULL)
+    why[--length] = 0;
+  if (length == 0)
+    snprintf (why, REASON_SIZE, "Windows error %lu", (unsigned long) code);
+}
+
+/* The wide-character form of the UTF-8 PATH, in memory the caller frees, or
+   NULL with the reason in WHY.  */
+static wchar_t *
+widen (const char *path, char *why)
+{
+  int count = MultiByteToWideChar (CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                   NULL, 0);
+  wchar_t *wide;
+
+  if (count <= 0)
+    {
+      give_reason (why, "the name is not valid UTF-8");
+      return NULL;
+    }
+  wide = malloc ((size_t) count * sizeof *wide);
+  if (!wide)
+    {
+      give_reason (why, strerror (ENOMEM));
+      return NULL;
+    }
+  if (MultiByteToWideChar (CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                           count) != count)
+    {
+      free (wide);
+      give_reason (why, "the name is not valid UTF-8");
+      return NULL;
+    }
+  return wide;
+}
+
+/* Whether the wide string S starts with PREFIX.  */
+static int
+starts_with (const wchar_t *s, const wchar_t *prefix)
+{
+  return wcsncmp (s, prefix, wcslen (prefix)) == 0;
+}
+
+/* Whether PATH names its file in a Windows namespace: with the \\?\ prefix
+   that lifts the path limit, or the \\.\ prefix of a device, or \??\ of the
+   NT form.  Windows takes such a name as it is, so nothing is added to it.  */
+static int
+has_namespace_prefix (const wchar_t *path)
+{
+  return starts_with (path, L"\\\\?\\") || starts_with (path, L"\\\\.\\")
+         || starts_with (path, L"\\??\\");
+}
+
+/* A copy of the wide string WIDE, in memory the caller frees, or NULL with
+   the reason in WHY.  */
+static wchar_t *
+copy_wide (const wchar_t *wide, char *why)
+{
+  size_t size = (wcslen (wide) + 1) * sizeof *wide;
+  wchar_t *copy = malloc (size);
+
+  if (!copy)
+    give_reason (why, strerror (ENOMEM));
+  else
+    memcpy (copy, wide, size);
+  return copy;
+}
+
+/* The name to open for WIDE, in memory the caller frees, or NULL with the
+   reason in WHY.  A path that is MAX_PATH characters or more, made absolute,
+   gets the \\?\ prefix (\\?\UNC\ for a network path), which lifts the limit
+   and has Windows take the path as it is.  A path that GetFullPathNameW
+   cannot resolve is no file to open, so it is reported and not tried as it
+   is.  */
+static wchar_t *
+open_name (const wchar_t *wide, char *why)
+{
+  static const wchar_t drive_prefix[] = L"\\\\?\\";
+  static const wchar_t unc_prefix[] = L"\\\\?\\UNC\\";
+  static const wchar_t network_root[] = L"\\\\";
+  const wchar_t *prefix = drive_prefix, *rest;
+  wchar_t *full, *name;
+  size_t prefix_length, rest_length;
+  DWORD need, length;
+
+  if (has_namespace_prefix (wide))
+    return copy_wide (wide, why);
+  need = GetFullPathNameW (wide, 0, NULL, NULL);
+  if (need == 0)
+    {
+      give_system_reason (why, GetLastError ());
+      return NULL;
+    }
+  if (need <= MAX_PATH)
+    return copy_wide (wide, why);
+  full = malloc ((size_t) need * sizeof *full);
+  if (!full)
+    {
+      give_reason (why, strerror (ENOMEM));
+      return NULL;
+    }
+  length = GetFullPathNameW (wide, need, full, NULL);
+  if (length == 0)
+    {
+      give_system_reason (why, GetLastError ());
+      free (full);
+      return NULL;
+    }
+  if (length >= need)
+    {
+      give_reason (why, "the path changed while it was resolved");
+      free (full);
+      return NULL;
+    }
+  rest = full;
+  if (has_namespace_prefix (full))
+    prefix = L"";
+  else if (starts_with (full, network_root))
+    {
+      prefix = unc_prefix;
+      rest = full + wcslen (network_root);
+    }
+  prefix_length = wcslen (prefix);
+  rest_length = wcslen (rest);
+  name = malloc ((prefix_length + rest_length + 1) * sizeof *name);
+  if (!name)
+    give_reason (why, strerror (ENOMEM));
+  else
+    {
+      memcpy (name, prefix, prefix_length * sizeof *name);
+      memcpy (name + prefix_length, rest, (rest_length + 1) * sizeof *name);
+    }
+  free (full);
+  return name;
+}
+
+/* Open the file at PATH, which is UTF-8, for reading or, for writing, for
+   update without truncating it.  On failure return NULL with the reason in
+   WHY.  */
+static FILE *
+open_file (const char *path, int for_writing, char *why)
+{
+  wchar_t *wide = widen (path, why), *name;
+  FILE *f;
+  int e;
+
+  if (!wide)
+    return NULL;
+  name = open_name (wide, why);
+  free (wide);
+  if (!name)
+    return NULL;
+  f = _wfopen (name, for_writing ? L"r+b" : L"rb");
+  e = errno;
+  free (name);
+  if (!f)
+    give_reason (why, strerror (e));
+  return f;
+}
+
+#else
+
+static FILE *
+open_file (const char *path, int for_writing, char *why)
+{
+  FILE *f = fopen (path, for_writing ? "r+b" : "rb");
+
+  if (!f)
+    give_reason (why, strerror (errno));
+  return f;
+}
+
+#endif
 
 /* Read F to its end, without asking its size first: ftell answers in a long,
    which is 32 bits on Windows, and the read finds the end as well.  Return
@@ -103,12 +298,12 @@ static unsigned char *
 read_file (const char *path, size_t *size, FILE *err)
 {
   char why[REASON_SIZE];
-  FILE *f = fopen (path, "rb");
+  FILE *f = open_file (path, 0, why);
   unsigned char *data;
 
   if (!f)
     {
-      fprintf (err, "dllpath: %s: cannot open: %s\n", path, strerror (errno));
+      fprintf (err, "dllpath: %s: cannot open: %s\n", path, why);
       return NULL;
     }
   data = read_all (f, size, why);
@@ -150,14 +345,14 @@ static int
 write_spans (const char *path, const unsigned char *data,
              const struct span *spans, size_t n, FILE *err)
 {
-  FILE *f = fopen (path, "r+b");
+  char why[REASON_SIZE];
+  FILE *f = open_file (path, 1, why);
   size_t i;
   int e;
 
   if (!f)
     {
-      fprintf (err, "dllpath: %s: cannot open for writing: %s\n", path,
-               strerror (errno));
+      fprintf (err, "dllpath: %s: cannot open for writing: %s\n", path, why);
       return -1;
     }
   for (i = 0; i < n; i++)
@@ -278,14 +473,22 @@ list (const char *path, FILE *out, FILE *err)
   return rc;
 }
 
+/* One --replace, or with no PATH one --revert.  */
+struct operation
+{
+  const char *name;
+  const char *path;
+};
+
 static int
-replace (const char *path, const char **pairs, int n_pairs, FILE *err)
+replace (const char *path, const struct operation *ops, size_t n_ops,
+         FILE *err)
 {
   struct dllpath_image img;
   char msg[DLLPATH_ERROR_SIZE];
   unsigned char *data, *before;
-  size_t size;
-  int i, rc = 0;
+  size_t size, i;
+  int rc = 0;
 
   data = read_file (path, &size, err);
   if (!data)
@@ -305,11 +508,9 @@ replace (const char *path, const char **pairs, int n_pairs, FILE *err)
       free (data);
       return 1;
     }
-  /* A pair whose path is NULL is a --revert.  */
-  for (i = 0; i < n_pairs && rc == 0; i++)
-    if ((pairs[2 * i + 1]
-           ? dllpath_replace (&img, pairs[2 * i], pairs[2 * i + 1], msg)
-           : dllpath_revert (&img, pairs[2 * i], msg))
+  for (i = 0; i < n_ops && rc == 0; i++)
+    if ((ops[i].path ? dllpath_replace (&img, ops[i].name, ops[i].path, msg)
+                     : dllpath_revert (&img, ops[i].name, msg))
         < 0)
       {
         fprintf (err, "dllpath: %s: %s\n", path, msg);
@@ -323,84 +524,115 @@ replace (const char *path, const char **pairs, int n_pairs, FILE *err)
   return rc;
 }
 
-int
-dllpath_cli (int argc, const char *const *argv, FILE *out, FILE *err)
+/* Add the operation on NAME, with PATH or, for a revert, none, to the N_OPS
+   of OPS.  Return 0, or -1 if NAME has an operation already: one DLL gets
+   one.  */
+static int
+add_operation (struct operation *ops, size_t *n_ops, const char *name,
+               const char *path, FILE *err)
 {
-  const char **pairs;
-  const char *file = NULL;
-  int i, n_pairs = 0, listing = 0, rc;
+  size_t i;
 
-  pairs = calloc ((size_t) (argc > 0 ? argc : 1), sizeof *pairs);
-  if (!pairs)
-    {
-      fprintf (err, "dllpath: out of memory\n");
-      return 1;
-    }
+  for (i = 0; i < *n_ops; i++)
+    if (dllpath_name_equal (ops[i].name, name))
+      {
+        fprintf (err, "dllpath: %s is named by two operations; give each DLL "
+                 "one --replace or --revert\n", name);
+        return -1;
+      }
+  ops[*n_ops].name = name;
+  ops[*n_ops].path = path;
+  (*n_ops)++;
+  return 0;
+}
+
+/* Run dllpath_cli's arguments, with OPS room for as many operations as they
+   can hold.  */
+static int
+run_arguments (int argc, const char *const *argv, struct operation *ops,
+               FILE *out, FILE *err)
+{
+  const char *file = NULL;
+  size_t n_ops = 0;
+  int i, listing = 0, options_done = 0;
+
   for (i = 1; i < argc; i++)
     {
-      if (strcmp (argv[i], "--help") == 0)
+      const char *arg = argv[i];
+
+      if (options_done || arg[0] != '-' || arg[1] != '-')
+        {
+          if (file)
+            {
+              fprintf (err, "dllpath: one FILE at a time\n");
+              return 2;
+            }
+          file = arg;
+        }
+      else if (strcmp (arg, "--") == 0)
+        options_done = 1;
+      else if (strcmp (arg, "--help") == 0)
         {
           fputs (usage_text, out);
-          free (pairs);
           return 0;
         }
-      if (strcmp (argv[i], "--version") == 0)
+      else if (strcmp (arg, "--version") == 0)
         {
           fprintf (out, "dllpath %s\n", DLLPATH_VERSION);
-          free (pairs);
           return 0;
         }
-      if (strcmp (argv[i], "--list") == 0)
+      else if (strcmp (arg, "--list") == 0)
         listing = 1;
-      else if (strcmp (argv[i], "--replace") == 0)
+      else if (strcmp (arg, "--replace") == 0)
         {
           if (i + 2 >= argc)
             {
               fprintf (err, "dllpath: --replace takes a NAME and a PATH\n");
-              free (pairs);
               return 2;
             }
-          pairs[2 * n_pairs] = argv[i + 1];
-          pairs[2 * n_pairs + 1] = argv[i + 2];
-          n_pairs++;
+          if (add_operation (ops, &n_ops, argv[i + 1], argv[i + 2], err) != 0)
+            return 2;
           i += 2;
         }
-      else if (strcmp (argv[i], "--revert") == 0)
+      else if (strcmp (arg, "--revert") == 0)
         {
           if (i + 1 >= argc)
             {
               fprintf (err, "dllpath: --revert takes a NAME\n");
-              free (pairs);
               return 2;
             }
-          pairs[2 * n_pairs] = argv[i + 1];
-          pairs[2 * n_pairs + 1] = NULL;
-          n_pairs++;
+          if (add_operation (ops, &n_ops, argv[i + 1], NULL, err) != 0)
+            return 2;
           i += 1;
         }
-      else if (argv[i][0] == '-' && argv[i][1] == '-')
-        {
-          fprintf (err, "dllpath: unknown option %s\n", argv[i]);
-          free (pairs);
-          return 2;
-        }
-      else if (file)
-        {
-          fprintf (err, "dllpath: one FILE at a time\n");
-          free (pairs);
-          return 2;
-        }
       else
-        file = argv[i];
+        {
+          fprintf (err, "dllpath: unknown option %s\n", arg);
+          return 2;
+        }
     }
 
-  if (!file || listing == (n_pairs > 0))
+  if (!file || listing == (n_ops > 0))
     {
       fputs (usage_text, err);
-      free (pairs);
       return 2;
     }
-  rc = listing ? list (file, out, err) : replace (file, pairs, n_pairs, err);
-  free (pairs);
+  return listing ? list (file, out, err) : replace (file, ops, n_ops, err);
+}
+
+int
+dllpath_cli (int argc, const char *const *argv, FILE *out, FILE *err)
+{
+  struct operation *ops;
+  int rc;
+
+  ops = calloc ((size_t) (argc > 0 ? argc : 1), sizeof *ops);
+  if (!ops)
+    {
+      fprintf (err, "dllpath: out of memory\n");
+      return 1;
+    }
+  rc = run_arguments (argc, argv, ops, out, err);
+  free (ops);
   return rc;
 }

@@ -154,6 +154,12 @@ ascii_casecmp (const char *a, const char *b)
     }
 }
 
+int
+dllpath_name_equal (const char *a, const char *b)
+{
+  return ascii_casecmp (a, b) == 0;
+}
+
 /* The part of PATH after its last backslash or slash.  */
 static const char *
 base_name (const char *path)
