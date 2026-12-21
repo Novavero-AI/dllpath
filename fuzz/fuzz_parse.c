@@ -20,7 +20,8 @@ LLVMFuzzerTestOneInput (const uint8_t *data, size_t size)
 
   if (!copy)
     return 0;
-  memcpy (copy, data, size);
+  if (size)
+    memcpy (copy, data, size);
   if (dllpath_parse (&img, copy, size, err) == 0)
     {
       for (i = 0; i < img.n_imports; i++)
