@@ -48,13 +48,18 @@ or `delayed`), whether it has a slot (`slot` or `none`), the name it was
 linked as, and the name it holds now, separated by tabs.
 
 `--replace NAME PATH`, repeatable, writes PATH into the slot of each import
-linked as NAME. PATH must be absolute with a drive letter (optionally with
-the `\\?\` prefix), end in NAME, fit the slot and stay within the loader's
-limit of 260 bytes with the terminating NUL; slashes are written as
-backslashes. dllpath refuses a relative path, and one rooted on the current
-drive (`\nix\store\...`): Windows resolves those against the current
-directory or drive of the process, not the directory of the program, so the
-DLL a program loaded would depend on where it was started from.
+linked as NAME. PATH must be ASCII, since the loader reads an import name in
+the process's code page, and absolute with a drive letter, end in NAME, fit
+the slot and stay within the loader's limit of 260 bytes with the
+terminating NUL. Its parts are separated by `/` or `\`, in any mix, and
+written with `\` only (`C:/nix/store/x/bin/hello.dll` is written as
+`C:\nix\store\x\bin\hello.dll`). dllpath refuses a path with a `.` or `..`
+part, a part that ends in a period or a space (Windows drops it), two
+separators in a row, or a separator at its end, and the `\\?\` prefix, which no path within the loader's limit needs. It refuses a relative
+path, and one rooted on the current drive (`\nix\store\...`): Windows
+resolves those against the current directory or drive of the process, not
+the directory of the program, so the DLL a program loaded would depend on
+where it was started from.
 
 `--revert NAME`, repeatable, writes back the name the import was linked
 with, in the linker's spelling, undoing any path. Once every import is
