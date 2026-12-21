@@ -443,7 +443,7 @@ test_revert_refusals (void)
 
   current_test = "revert refusals";
   expect_revert_refusal (&fx, "absent.dll", "imports no DLL named absent.dll");
-  fx.is_signed = 1;
+  fx.cert = CERT_SIGNED;
   expect_revert_refusal (&fx, "mylib.dll", "the file is signed");
   fx = standard ();
   fx.with_section = 0;
@@ -574,7 +574,7 @@ test_refusals (void)
 
   /* A signed file.  */
   fx = standard ();
-  fx.is_signed = 1;
+  fx.cert = CERT_SIGNED;
   current_test = "refusals, signed";
   expect_refusal (&fx, "mylib.dll", LIB_PATH, "the file is signed");
 
@@ -583,6 +583,77 @@ test_refusals (void)
   fx.with_section = 0;
   current_test = "refusals, no section";
   expect_refusal (&fx, "mylib.dll", LIB_PATH, "has no .dllpath section");
+}
+
+/* Write into PATH, which holds LEN + 1 bytes, the path of LEN characters
+   that ends in mylib.dll: C:\xxx...\mylib.dll.  LEN is at least 13.  */
+static void
+make_path (char *path, size_t len)
+{
+  size_t filler = len - strlen ("C:\\") - strlen ("\\mylib.dll");
+
+  strcpy (path, "C:\\");
+  memset (path + strlen (path), 'x', filler);
+  strcpy (path + strlen ("C:\\") + filler, "\\mylib.dll");
+}
+
+/* dllpath_replace takes PATH for mylib.dll into an image with slots of
+   SLOT_SIZE bytes, and the image parses again with the path in its slot.  */
+static void
+expect_fits (uint32_t slot_size, const char *path)
+{
+  struct fixture fx = standard ();
+  struct dllpath_image img;
+  const struct dllpath_import *imp;
+  char err[DLLPATH_ERROR_SIZE];
+  unsigned char *data;
+  size_t size;
+
+  fx.slot_size = slot_size;
+  data = fixture_build (&fx, &size);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  CHECK (dllpath_replace (&img, "mylib.dll", path, err) == 1);
+  dllpath_finish (&img);
+  dllpath_free (&img);
+  CHECK (dllpath_parse (&img, data, size, err) == 0);
+  imp = find (&img, "mylib.dll");
+  CHECK (imp && strcmp (dllpath_current (&img, imp), path) == 0);
+  dllpath_free (&img);
+  free (data);
+}
+
+/* The loader takes an import name of DLLPATH_LOADER_LIMIT bytes with its NUL,
+   and a slot holds a name of its size with the NUL: one byte more is refused
+   in each.  */
+static void
+test_length_limits (void)
+{
+  char path[DLLPATH_LOADER_LIMIT + 8];
+  struct fixture fx = standard ();
+  size_t len;
+
+  current_test = "length limits";
+  /* 259 and 260 bytes with the NUL fit the loader; 261 do not.  */
+  fx.slot_size = 301;
+  for (len = DLLPATH_LOADER_LIMIT - 2; len <= DLLPATH_LOADER_LIMIT; len++)
+    {
+      make_path (path, len);
+      if (len + 1 <= DLLPATH_LOADER_LIMIT)
+        expect_fits (301, path);
+      else
+        expect_refusal (&fx, "mylib.dll", path, "past the loader's limit");
+    }
+
+  /* In a slot of 64 bytes, 63 characters and the NUL fit, 64 do not.  */
+  fx.slot_size = 64;
+  for (len = 62; len <= 64; len++)
+    {
+      make_path (path, len);
+      if (len + 1 <= 64)
+        expect_fits (64, path);
+      else
+        expect_refusal (&fx, "mylib.dll", path, "does not fit its slot of 64");
+    }
 }
 
 static void
@@ -779,9 +850,94 @@ test_faults (void)
   expect_parse_error (FAULT_UNTERMINATED, "no name that ends inside it");
   expect_parse_error (FAULT_SLOT_PAST_END, "does not fit in its section");
   expect_parse_error (FAULT_SECTION_PTR_PAST_END, "section is truncated");
-  expect_parse_error (FAULT_NAME_TOO_LONG, "the static import descriptor at "
-                      "0x");
-  expect_parse_error (FAULT_NAME_TOO_LONG, "does not end within 65536 bytes");
+}
+
+/* A 32-bit image's delay import descriptor may hold virtual addresses, an
+   image base above the RVAs, where its RVA attribute is clear; a 64-bit
+   image's holds RVAs whatever the attribute says, since 32 bits cannot hold
+   an address there.  */
+static void
+test_delay_virtual_addresses (void)
+{
+  int pe32;
+
+  current_test = "delay import descriptors in the virtual address form";
+  for (pe32 = 0; pe32 <= 1; pe32++)
+    {
+      struct fixture fx = standard ();
+      struct dllpath_image img;
+      const struct dllpath_import *imp;
+      char err[DLLPATH_ERROR_SIZE];
+      unsigned char *data;
+      size_t size;
+
+      fx.pe32 = pe32;
+      fx.delay_va = 1;
+      data = fixture_build (&fx, &size);
+      CHECK (dllpath_parse (&img, data, size, err) == 0);
+      CHECK (img.n_imports == 3);
+      imp = find (&img, "delayed.dll");
+      CHECK (imp && imp->kind == DLLPATH_DELAYED && imp->slotted);
+      CHECK (dllpath_replace (&img, "delayed.dll", DELAYED_PATH, err) == 1);
+      CHECK (imp && strcmp (dllpath_current (&img, imp), DELAYED_PATH) == 0);
+      dllpath_free (&img);
+      free (data);
+    }
+}
+
+/* A fault in a delay import descriptor is named as the delay import
+   table's.  */
+static void
+test_delay_faults (void)
+{
+  struct fixture fx = standard ();
+
+  current_test = "delay faults";
+  expect_parse_error (FAULT_DELAY_NAME_UNREADABLE,
+                      "the delayed import descriptor at 0x");
+  expect_parse_error (FAULT_DELAY_NAME_UNREADABLE,
+                      "names no readable DLL name");
+  fx.pe32 = 1;
+  fx.delay_va = 1;
+  fx.fault = FAULT_DELAY_VA_BELOW_BASE;
+  expect_image_refused (&fx, "names an address below the image base");
+}
+
+/* The image is signed where its certificate table has a size, whatever its
+   offset says, and a signed image is not written.  */
+static void
+test_signed_detection (void)
+{
+  static const struct
+  {
+    enum fixture_certificate cert;
+    int is_signed;
+  } cases[] = { { CERT_NONE, 0 },
+                { CERT_SIGNED, 1 },
+                { CERT_OFFSET_ONLY, 0 },
+                { CERT_SIZE_ONLY, 1 } };
+  size_t i;
+
+  current_test = "signed detection";
+  for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+      struct fixture fx = standard ();
+      struct dllpath_image img;
+      char err[DLLPATH_ERROR_SIZE];
+      unsigned char *data;
+      size_t size;
+
+      fx.cert = cases[i].cert;
+      data = fixture_build (&fx, &size);
+      CHECK (dllpath_parse (&img, data, size, err) == 0);
+      CHECK (img.is_signed == cases[i].is_signed);
+      CHECK ((dllpath_replace (&img, "mylib.dll", LIB_PATH, err) == 1)
+             == !cases[i].is_signed);
+      CHECK ((dllpath_revert (&img, "mylib.dll", err) == 1)
+             == !cases[i].is_signed);
+      dllpath_free (&img);
+      free (data);
+    }
 }
 
 /* The import table ends at the first descriptor with no Name or no
@@ -837,6 +993,58 @@ test_slot_extent (void)
   expect_image_refused (&fx, "holds data after its name");
 }
 
+/* The .dllpath section's header and entries that are cut short or say what
+   cannot be, and a second section of the name.  */
+static void
+test_section_faults (void)
+{
+  struct fixture fx = standard ();
+
+  current_test = "section faults";
+  expect_parse_error (FAULT_SECTION_SHORT, "the .dllpath section is "
+                      "truncated");
+  expect_parse_error (FAULT_COUNTS_TOO_BIG, "the .dllpath section is "
+                      "truncated");
+  expect_parse_error (FAULT_DELAYED_COUNT_TOO_BIG, "the .dllpath section is "
+                      "truncated");
+  expect_parse_error (FAULT_NAME_MISSING, "name of entry 2 is missing or "
+                      "malformed");
+  expect_parse_error (FAULT_TWO_SECTIONS, "two .dllpath sections");
+
+  /* A slot size below 2 or above 65536 is out of range; those at the ends
+     of the range pass that check and meet the next.  */
+  fx.section_slot_size = 1;
+  expect_image_refused (&fx, "a slot size of 1");
+  fx.section_slot_size = 65537;
+  expect_image_refused (&fx, "a slot size of 65537");
+  fx.section_slot_size = 2;
+  expect_image_refused (&fx, "holds no name that ends inside it");
+  fx.section_slot_size = 65536;
+  expect_image_refused (&fx, "does not fit in its section");
+}
+
+/* A table whose descriptors end with no terminator: it never ends, or its
+   section does.  */
+static void
+test_table_faults (void)
+{
+  struct fixture fx = standard ();
+
+  current_test = "table faults";
+  expect_parse_error (FAULT_NO_TERMINATOR, "the import table has no end");
+  expect_parse_error (FAULT_NAME_TOO_LONG, "the static import descriptor at "
+                      "0x");
+  expect_parse_error (FAULT_NAME_TOO_LONG, "does not end within 65536 bytes");
+  expect_parse_error (FAULT_STATIC_TABLE_RUNS_OUT,
+                      "the import table runs out of its section");
+  expect_parse_error (FAULT_DELAY_TABLE_RUNS_OUT,
+                      "the delay import table runs out of its section");
+  /* Without a section, the table is all there is to refuse the file.  */
+  fx.with_section = 0;
+  fx.fault = FAULT_STATIC_TABLE_RUNS_OUT;
+  expect_image_refused (&fx, "the import table runs out of its section");
+}
+
 static void
 put_16 (unsigned char *data, size_t off, uint32_t value)
 {
@@ -865,6 +1073,68 @@ expect_data_refused (unsigned char *data, size_t size, const char *want)
       fprintf (stderr, "FAIL %s: wanted \"%s\" in \"%s\"\n", current_test,
                want, err);
       failures++;
+    }
+}
+
+/* The headers, cut short or saying what cannot be: a truncated optional
+   header, a truncated section table, a magic that is neither PE32's nor
+   PE32+'s, and a PE signature past the end.  */
+static void
+test_header_faults (void)
+{
+  int pe32;
+
+  current_test = "header faults";
+  for (pe32 = 0; pe32 <= 1; pe32++)
+    {
+      struct fixture fx = standard ();
+      unsigned char *data;
+      size_t size, pe, opt, sec, opt_size, n_sections;
+
+      fx.pe32 = pe32;
+      data = fixture_build (&fx, &size);
+      pe = read32 (data + 0x3c);
+      opt = pe + 24;
+      opt_size = (size_t) (data[pe + 20] | (data[pe + 21] << 8));
+      n_sections = (size_t) (data[pe + 6] | (data[pe + 7] << 8));
+      sec = opt + opt_size;
+
+      /* The file ends inside the optional header.  */
+      expect_data_refused (data, opt + 10, "the optional header is "
+                           "truncated");
+      /* The optional header's size says it ends before its fixed fields
+         do, or before its magic does.  */
+      put_16 (data, pe + 20, pe32 ? 90 : 100);
+      expect_data_refused (data, size, "the optional header is truncated");
+      put_16 (data, pe + 20, 1);
+      expect_data_refused (data, size, "the optional header is truncated");
+      put_16 (data, pe + 20, (uint32_t) opt_size);
+
+      put_16 (data, opt, 0x107);
+      expect_data_refused (data, size, "unknown optional header magic "
+                           "0x107");
+      put_16 (data, opt, pe32 ? 0x10b : 0x20b);
+
+      /* The file ends inside the section table, or the table counts more
+         sections than the file holds but not more than the loader accepts.  */
+      expect_data_refused (data, sec + 50, "the section table is truncated");
+      CHECK (size < sec + DLLPATH_MAX_SECTIONS * SECTION_HEADER_SIZE);
+      put_16 (data, pe + 6, DLLPATH_MAX_SECTIONS);
+      expect_data_refused (data, size, "the section table is truncated");
+
+      /* More sections than the loader accepts, whether the file holds their
+         headers or not.  */
+      put_16 (data, pe + 6, DLLPATH_MAX_SECTIONS + 1);
+      expect_data_refused (data, size, "the file has 97 sections, and the "
+                           "Windows loader accepts at most 96");
+      put_16 (data, pe + 6, 0x7fff);
+      expect_data_refused (data, size, "the file has 32767 sections");
+      put_16 (data, pe + 6, (uint32_t) n_sections);
+
+      put_32 (data, 0x3c, (uint32_t) size);
+      expect_data_refused (data, size, "no PE signature");
+      put_32 (data, 0x3c, (uint32_t) pe);
+      free (data);
     }
 }
 
@@ -1356,6 +1626,53 @@ test_cli_stale_checksum (void)
   free (written);
 }
 
+/* Every error the command line reports names the file and says why.  */
+static void
+test_cli_messages (void)
+{
+  struct fixture fx = standard ();
+  unsigned char *data, junk[256];
+  size_t size;
+  char out[4096];
+  const char *list[] = { "dllpath", "--list", "t-msg.exe" };
+  const char *replace[] = { "dllpath", "--replace", "mylib.dll", LIB_PATH,
+                            "t-msg.exe" };
+  const char *absent[] = { "dllpath", "--replace", "absent.dll",
+                           "C:\\x\\absent.dll", "t-msg.exe" };
+  const char *relative[] = { "dllpath", "--replace", "mylib.dll",
+                             "mylib.dll", "t-msg.exe" };
+
+  current_test = "command line messages";
+
+  memset (junk, 0x41, sizeof junk);
+  CHECK (write_bytes ("t-msg.exe", junk, sizeof junk) == 0);
+  CHECK (run (3, list, out, sizeof out) == 1);
+  CHECK (strstr (run_err, "dllpath: t-msg.exe: not a PE file") != NULL);
+  CHECK (run (5, replace, out, sizeof out) == 1);
+  CHECK (strstr (run_err, "dllpath: t-msg.exe: not a PE file") != NULL);
+
+  fx.fault = FAULT_VERSION_2;
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-msg.exe", data, size) == 0);
+  free (data);
+  CHECK (run (3, list, out, sizeof out) == 1);
+  CHECK (strstr (run_err, "dllpath: t-msg.exe: the .dllpath section is "
+                          "format version 2") != NULL);
+
+  fx = standard ();
+  data = fixture_build (&fx, &size);
+  CHECK (write_bytes ("t-msg.exe", data, size) == 0);
+  CHECK (run (5, absent, out, sizeof out) == 1);
+  CHECK (strstr (run_err, "dllpath: t-msg.exe: imports no DLL named "
+                          "absent.dll") != NULL);
+  CHECK (run (5, relative, out, sizeof out) == 1);
+  CHECK (strstr (run_err, "dllpath: t-msg.exe: mylib.dll is not an absolute "
+                          "path") != NULL);
+  CHECK (file_holds ("t-msg.exe", data, size));
+  free (data);
+  remove ("t-msg.exe");
+}
+
 #ifndef _WIN32
 
 /* Reverting a file that holds the linker's names changes no byte, so the
@@ -1696,27 +2013,92 @@ test_mutations (void)
   free (pristine);
 }
 
+/* The fixture the Ith seed of the fuzz corpus is built from.  */
+static struct fixture
+corpus_fixture (size_t i)
+{
+  struct fixture fx = standard ();
+
+  switch (i)
+    {
+    case 1:
+      fx.pe32 = 1;
+      break;
+    case 2:
+      fx.with_section = 0;
+      break;
+    case 3:
+      fx.cert = CERT_SIGNED;
+      break;
+    case 4:
+      fx.n_delayed = 0;
+      break;
+    case 5:
+      fx.pe32 = 1;
+      fx.delay_va = 1;
+      break;
+    case 6:
+      fx.pe_offset = 0x81;
+      break;
+    case 7:
+      fx.reverse_entries = 1;
+      break;
+    case 8:
+      fx.fault = FAULT_SECTIONS_OVERLAP;
+      break;
+    case 9:
+      fx.fault = FAULT_SLOTS_OVERLAP;
+      break;
+    case 10:
+      fx.fault = FAULT_STATIC_TABLE_RUNS_OUT;
+      break;
+    case 11:
+      fx.n_statics = 1;
+      fx.n_delayed = 0;
+      fx.fault = FAULT_SLOT_ON_TERMINATOR;
+      break;
+    case 12:
+      fx.n_statics = 1;
+      fx.n_delayed = 0;
+      fx.fault = FAULT_SLOT_ON_RECORD;
+      break;
+    case 13:
+      fx.n_statics = 0;
+      fx.fault = FAULT_SLOT_ON_DELAY_TERMINATOR;
+      break;
+    case 14:
+      fx.statics = one_short;
+      fx.n_statics = 1;
+      fx.n_delayed = 0;
+      fx.slot_size = 8;
+      fx.fault = FAULT_SLOT_ON_DESCRIPTOR;
+      break;
+    default:
+      break;
+    }
+  return fx;
+}
+
 /* Write the fixtures into DIR, as the fuzz job's seed corpus.  */
 static int
 write_corpus (const char *dir)
 {
-  static const char *const names[] = { "pe32plus", "pe32", "no-section",
-                                       "signed", "no-delayed" };
+  static const char *const names[] = {
+    "pe32plus", "pe32", "no-section", "signed", "no-delayed", "delay-va",
+    "odd-lfanew", "reversed-entries", "overlapping-sections",
+    "overlapping-slots", "table-runs-out", "slot-on-terminator",
+    "slot-on-record", "slot-on-delay-terminator", "slot-on-descriptor"
+  };
   size_t i;
 
   for (i = 0; i < sizeof names / sizeof names[0]; i++)
     {
-      struct fixture fx = standard ();
+      struct fixture fx = corpus_fixture (i);
       char path[1024];
       unsigned char *data;
       size_t size;
       int rc;
 
-      fx.pe32 = i == 1;
-      fx.with_section = i != 2;
-      fx.is_signed = i == 3;
-      if (i == 4)
-        fx.n_delayed = 0;
       data = fixture_build (&fx, &size);
       snprintf (path, sizeof path, "%s/%s.exe", dir, names[i]);
       rc = write_bytes (path, data, size);
@@ -1750,13 +2132,20 @@ main (int argc, char **argv)
   test_prefixed_slot ();
   test_revert_refusals ();
   test_refusals ();
+  test_length_limits ();
   test_no_section ();
   test_checksum_reference ();
   test_checksum_alignment ();
   test_checksum_kept_zero ();
   test_faults ();
   test_slot_extent ();
+  test_section_faults ();
+  test_table_faults ();
+  test_header_faults ();
   test_import_table_end ();
+  test_delay_virtual_addresses ();
+  test_delay_faults ();
+  test_signed_detection ();
   test_not_pe ();
   test_cli ();
   test_cli_writes ();
@@ -1764,6 +2153,7 @@ main (int argc, char **argv)
   test_cli_file_sizes ();
   test_cli_slashes ();
   test_cli_stale_checksum ();
+  test_cli_messages ();
 #ifdef _WIN32
   test_long_path ();
 #else
