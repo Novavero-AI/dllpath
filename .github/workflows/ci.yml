@@ -146,6 +146,12 @@ jobs:
           fi
       - name: The program runs
         run: ./dllpath.exe --version
+      # The Makefile reads the compiler's target, not the OS variable that
+      # Windows sets and a cross build or a Nix build leaves unset.
+      - name: A build with the OS variable unset
+        run: |
+          env -u OS make CC=gcc WERROR=1 clean all
+          ./dllpath.exe --version
 
   fuzz:
     name: Fuzz
