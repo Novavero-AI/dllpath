@@ -54,10 +54,10 @@ The image:
   header gives, a PE32 or PE32+ optional header with its fixed fields, and
   the whole section table.
 - It has at most 96 sections, the limit Microsoft's PE format documentation
-  gives for the Windows loader. The
-  sections ascend in address and none starts inside the one before it, which
-  holds the addresses from its start for its `VirtualSize` (`SizeOfRawData`
-  where that is zero), so that an address is in one section only.
+  gives for the Windows loader. The sections ascend in address and none starts
+  inside the one before it, which holds the addresses from its start for its
+  `VirtualSize` (`SizeOfRawData` where that is zero), so that an address is in
+  one section only.
 - `FileAlignment` is a power of two from 512 to 65536, and the file offset
   of each section's data (`PointerToRawData`) is a multiple of it, for each
   section that has data, as the PE format requires. A loader that rounds an
@@ -114,6 +114,7 @@ The path that `--replace` writes into a slot:
   the loader's limit does not need it.
 - It ends in the name the import was linked as, compared without regard to
   case, and with its NUL it is at most 260 bytes and fits the slot.
+
 The linker places each slot in the import names area. dllpath does not know
 what the bytes around a slot mean, so the parts above are the only ones it
 protects, and a write changes only the bytes of its slot and the checksum
