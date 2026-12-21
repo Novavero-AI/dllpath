@@ -61,6 +61,20 @@ report_failure (char *err, const char *fmt, ...)
    parse as one that may have succeeded.  */
 #define fail(...) (report_failure (__VA_ARGS__), -1)
 
+/* A broken invariant is a defect in dllpath, not a fault of the file it
+   reads, so it aborts in every build: an assert compiled out by NDEBUG would
+   let the write that follows go on.  */
+#define INVARIANT(cond)                                                      \
+  do                                                                         \
+    {                                                                        \
+      if (!(cond))                                                           \
+        {                                                                    \
+          fprintf (stderr, "dllpath: broken invariant: %s\n", #cond);        \
+          abort ();                                                          \
+        }                                                                    \
+    }                                                                        \
+  while (0)
+
 static uint16_t
 get16 (const unsigned char *p)
 {
@@ -391,45 +405,16 @@ kind_name (enum dllpath_kind kind)
   return kind == DLLPATH_STATIC ? "static" : "delayed";
 }
 
+/* Attach each of the N entries of the .dllpath section, which holds LEN
+   bytes at P, to its descriptor's import: record the name the DLL was linked
+   as, and check that the slot is where the descriptor's name is.  What the
+   slots hold is checked later.  */
 static int
-parse_section (struct parser *ps)
+read_entries (struct parser *ps, const unsigned char *p, size_t len,
+              uint32_t n_static, size_t n)
 {
   struct dllpath_image *img = ps->img;
-  const unsigned char *d = img->data, *p;
-  const struct section *s = NULL;
-  uint32_t n_static, n_delayed, version;
-  size_t i, n, len, names;
-
-  for (i = 0; i < ps->n_sections; i++)
-    if (strcmp (ps->sections[i].name, ".dllpath") == 0)
-      {
-        if (s)
-          return fail (ps->err, "the file has two .dllpath sections");
-        s = &ps->sections[i];
-      }
-  if (!s)
-    return 0;
-
-  p = d + s->ptr;
-  len = s->extent;
-  if (len < 16)
-    return fail (ps->err, "the .dllpath section is truncated");
-  version = get32 (p);
-  if (version != DLLPATH_FORMAT_VERSION)
-    return fail (ps->err, "the .dllpath section is format version %lu; "
-                 "dllpath reads version %d",
-                 (unsigned long) version, DLLPATH_FORMAT_VERSION);
-  img->has_section = 1;
-  img->slot_size = get32 (p + 4);
-  n_static = get32 (p + 8);
-  n_delayed = get32 (p + 12);
-  if (img->slot_size < 2 || img->slot_size > MAX_SLOT_SIZE)
-    return fail (ps->err, "the .dllpath section gives a slot size of %lu",
-                 (unsigned long) img->slot_size);
-  if (n_static > (len - 16) / 8 || n_delayed > (len - 16) / 8 - n_static)
-    return fail (ps->err, "the .dllpath section is truncated");
-  n = (size_t) n_static + n_delayed;
-  names = 16 + 8 * n;
+  size_t i, j, names = 16 + 8 * n;
 
   for (i = 0; i < n; i++)
     {
@@ -437,9 +422,8 @@ parse_section (struct parser *ps)
       uint32_t slot_rva = get32 (p + 16 + 8 * i);
       uint32_t desc_rva = get32 (p + 16 + 8 * i + 4);
       struct dllpath_import *imp = NULL;
-      const char *current;
       long name_len;
-      size_t j, slot_off;
+      size_t slot_off;
 
       name_len = names < len ? name_length (p + names, len - names) : -1;
       if (name_len < 0)
@@ -468,6 +452,14 @@ parse_section (struct parser *ps)
       if (rva_to_off (ps, slot_rva, img->slot_size, &slot_off, NULL) != 0)
         return fail (ps->err, "the slot at 0x%lx does not fit in its "
                      "section", (unsigned long) slot_rva);
+      /* The descriptor's name was read at the first section holding its
+         first byte, and the slot is where the first section holding all of
+         it puts it.  Sections that overlap can disagree, and a write at the
+         name's offset would then leave the slot's section.  */
+      if (slot_off != imp->name_off)
+        return fail (ps->err, "the slot at 0x%lx is not where the descriptor "
+                     "reads its name: two sections overlap there",
+                     (unsigned long) slot_rva);
 
       imp->original = malloc ((size_t) name_len + 1);
       if (!imp->original)
@@ -476,25 +468,134 @@ parse_section (struct parser *ps)
       names += (size_t) name_len + 1;
       imp->slotted = 1;
       imp->name_room = img->slot_size;
+    }
+  return 0;
+}
 
-      current = (const char *) d + imp->name_off;
-      if (name_length (d + imp->name_off, img->slot_size) < 0)
+static int
+compare_slot_offsets (const void *a, const void *b)
+{
+  const struct dllpath_import *x = *(const struct dllpath_import *const *) a;
+  const struct dllpath_import *y = *(const struct dllpath_import *const *) b;
+
+  return (x->name_off > y->name_off) - (x->name_off < y->name_off);
+}
+
+/* Check that no two slots share a byte, so that writing one never changes
+   another.  */
+static int
+check_slot_overlap (struct parser *ps)
+{
+  const struct dllpath_image *img = ps->img;
+  const struct dllpath_import **order;
+  size_t i;
+  int rc = 0;
+
+  if (img->n_imports < 2)
+    return 0;
+  if (img->n_imports > SIZE_MAX / sizeof *order)
+    return fail (ps->err, "out of memory");
+  order = malloc (img->n_imports * sizeof *order);
+  if (!order)
+    return fail (ps->err, "out of memory");
+  for (i = 0; i < img->n_imports; i++)
+    order[i] = &img->imports[i];
+  qsort (order, img->n_imports, sizeof *order, compare_slot_offsets);
+  for (i = 1; i < img->n_imports && rc == 0; i++)
+    if (order[i]->name_off - order[i - 1]->name_off < img->slot_size)
+      rc = fail (ps->err, "the slots of %s and %s overlap",
+                 order[i - 1]->original, order[i]->original);
+  free (order);
+  return rc;
+}
+
+/* Check what each slot holds: a name that ends inside it, zeros after the
+   name's NUL, and the name the .dllpath section says it was linked as or an
+   absolute path ending in it.  */
+static int
+check_slot_contents (struct parser *ps)
+{
+  const struct dllpath_image *img = ps->img;
+  const unsigned char *d = img->data;
+  size_t i, k;
+
+  for (i = 0; i < img->n_imports; i++)
+    {
+      const struct dllpath_import *imp = &img->imports[i];
+      const unsigned char *slot = d + imp->name_off;
+      const char *current = (const char *) slot;
+      long name_len = name_length (slot, img->slot_size);
+
+      if (name_len < 0)
         return fail (ps->err, "the slot at 0x%lx holds no name that ends "
-                     "inside it", (unsigned long) slot_rva);
+                     "inside it", (unsigned long) imp->name_rva);
+      for (k = (size_t) name_len + 1; k < img->slot_size; k++)
+        if (slot[k] != 0)
+          return fail (ps->err, "the slot at 0x%lx holds data after its "
+                       "name", (unsigned long) imp->name_rva);
       if (ascii_casecmp (current, imp->original) != 0
           && !(is_absolute_path (current)
                && ascii_casecmp (base_name (current), imp->original) == 0))
         return fail (ps->err, "the slot at 0x%lx holds %s, but the "
                      ".dllpath section says it was linked as %s",
-                     (unsigned long) slot_rva, current, imp->original);
+                     (unsigned long) imp->name_rva, current, imp->original);
     }
+  return 0;
+}
 
+static int
+parse_section (struct parser *ps)
+{
+  struct dllpath_image *img = ps->img;
+  const unsigned char *d = img->data, *p;
+  const struct section *s = NULL;
+  uint32_t n_static, n_delayed, version;
+  size_t i, len;
+  int rc;
+
+  for (i = 0; i < ps->n_sections; i++)
+    if (strcmp (ps->sections[i].name, ".dllpath") == 0)
+      {
+        if (s)
+          return fail (ps->err, "the file has two .dllpath sections");
+        s = &ps->sections[i];
+      }
+  if (!s)
+    return 0;
+
+  len = s->extent;
+  if (len < 16)
+    return fail (ps->err, "the .dllpath section is truncated");
+  /* The extent is zero where the section's data starts past the end of the
+     file, so this pointer is formed only inside the file.  */
+  p = d + s->ptr;
+  version = get32 (p);
+  if (version != DLLPATH_FORMAT_VERSION)
+    return fail (ps->err, "the .dllpath section is format version %lu; "
+                 "dllpath reads version %d",
+                 (unsigned long) version, DLLPATH_FORMAT_VERSION);
+  img->has_section = 1;
+  img->slot_size = get32 (p + 4);
+  n_static = get32 (p + 8);
+  n_delayed = get32 (p + 12);
+  if (img->slot_size < 2 || img->slot_size > MAX_SLOT_SIZE)
+    return fail (ps->err, "the .dllpath section gives a slot size of %lu",
+                 (unsigned long) img->slot_size);
+  if (n_static > (len - 16) / 8 || n_delayed > (len - 16) / 8 - n_static)
+    return fail (ps->err, "the .dllpath section is truncated");
+
+  rc = read_entries (ps, p, len, n_static, (size_t) n_static + n_delayed);
+  if (rc != 0)
+    return rc;
   for (i = 0; i < img->n_imports; i++)
     if (!img->imports[i].slotted)
       return fail (ps->err, "the %s import of %s has no slot in the "
                    ".dllpath section", kind_name (img->imports[i].kind),
                    (const char *) d + img->imports[i].name_off);
-  return 0;
+  rc = check_slot_overlap (ps);
+  if (rc != 0)
+    return rc;
+  return check_slot_contents (ps);
 }
 
 int
@@ -596,6 +697,8 @@ fill_slots (struct dllpath_image *img, const char *name, const char *text)
 
       if (!imp->slotted || ascii_casecmp (imp->original, name) != 0)
         continue;
+      INVARIANT (in_file (img, imp->name_off, img->slot_size));
+      INVARIANT (strlen (t) < img->slot_size);
       memset (img->data + imp->name_off, 0, img->slot_size);
       memcpy (img->data + imp->name_off, t, strlen (t));
     }

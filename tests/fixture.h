@@ -20,7 +20,16 @@ enum fixture_fault
   FAULT_MISSING_ENTRY,  /* a descriptor has no entry */
   FAULT_DUPLICATE_ENTRY,/* two entries name one descriptor */
   FAULT_UNTERMINATED,   /* a slot is full, with no NUL */
-  FAULT_SLOT_PAST_END   /* the last slot runs past its section */
+  FAULT_SLOT_PAST_END,  /* the last slot runs past its section */
+  FAULT_SECTIONS_OVERLAP,/* an earlier section holds the first slot's name
+                            from a copy elsewhere in the file, and a later
+                            one holds the whole slot */
+  FAULT_PADDING_DIRTY,  /* a byte after the first slot's name is not zero */
+  FAULT_SLOTS_OVERLAP,  /* the second descriptor names the middle of the
+                           first slot's name, where a name of its own ends
+                           with the slot's zeros */
+  FAULT_SECTION_PTR_PAST_END /* the .dllpath section's data starts past the
+                                end of the file */
 };
 
 struct fixture
@@ -30,7 +39,9 @@ struct fixture
   const char *const *delayed;
   size_t n_delayed;
   int with_section;
-  uint32_t slot_size;   /* 301 if 0 */
+  uint32_t slot_size;   /* the bytes each slot reserves, 301 if 0 */
+  uint32_t section_slot_size; /* what the .dllpath section says, slot_size
+                                 if 0 */
   int pe32;             /* a 32-bit image, else PE32+ */
   int checksum;         /* write a checksum, as a linker may */
   int is_signed;        /* give the image a certificate table */
