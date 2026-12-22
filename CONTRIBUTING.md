@@ -2,7 +2,8 @@
 
 Bug reports, questions and pull requests are welcome. Use
 [GitHub issues](https://github.com/Novavero-AI/dllpath/issues) for bugs and
-questions.
+questions. Planned work is on the
+[Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
 
 ## Reporting a bug
 

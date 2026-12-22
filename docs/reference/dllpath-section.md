@@ -104,9 +104,13 @@ The slots:
 
 The path that `--replace` writes into a slot:
 
-- It is ASCII, absolute (a drive letter, a colon and a separator), holds none
-  of the characters `"*<>?|` or a control character, and has no colon but the
-  drive's.
+- It is ASCII, since the loader reads an import name in the process's code
+  page, holds none of the characters `"*<>?|` or a control character, and has
+  no colon but the drive's.
+- It is absolute: a drive letter, a colon and a separator. Windows resolves a
+  relative path, or one rooted on the current drive (`\nix\store\...`),
+  against the current directory or drive of the process, so the DLL a program
+  loads would depend on where it was started from.
 - Its parts are separated by `/` or `\`, and the slot holds `\` in each
   place. A part that is empty (two separators in a row, or a separator at the
   end), `.` or `..` is refused, and so is one that ends in a period or a

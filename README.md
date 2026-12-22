@@ -6,8 +6,9 @@ It is the Windows counterpart of an ELF RUNPATH or a Mach-O install name, for
 package managers that keep each package in a store path of its own, as Nix
 does.
 
-A package set's fixup phase runs it on each program and DLL a build
-produces.
+[nova-pkgs](https://github.com/Novavero-AI/nova-pkgs) runs it in its
+[fixup phase](https://github.com/Novavero-AI/nova-pkgs/blob/main/pkgs/stdenv/windows/setup-hooks/dll-paths.sh)
+on each program and DLL a build produces.
 
 ## How it works
 
@@ -20,19 +21,21 @@ linked, and dllpath fills it in afterwards.
 1. GNU ld, given `--enable-dllpath-section`, pads each imported DLL name,
    static and delay-loaded, to a fixed size (`--dllpath-size=N`, 301 bytes by
    default) and records each slot in a `.dllpath` section.
-2. dllpath reads the program's import and delay import tables, overwrites each
-   slot with the DLL's absolute path, and updates the PE checksum if its field
-   is not zero, as it is where the linker wrote one. Nothing moves and no
-   other byte changes, so a rewrite is reproducible.
-3. Windows then loads each DLL from the path the program names: from any
-   directory, and through a link to the program.
+2. dllpath reads the program's import and delay import tables, overwrites the
+   slot of each DLL it is given a path for with that path, and updates the PE
+   checksum if its field is not zero, as it is where the linker wrote one.
+   Nothing moves and no other byte changes, so a rewrite is reproducible.
+3. Windows then loads each of those DLLs from the path the program names: from
+   any directory, and through a link to the program. An import given no path
+   keeps its bare name, which suits a DLL of Windows itself.
 
 ## What it needs
 
-A program linked with `--enable-dllpath-section`, an option of a GNU ld that
-carries the change credited below. A file linked without the section has no
-slots. `--list` shows its imports with `none` for the slot, and `--replace`
-and `--revert` refuse it, exit 1 and write nothing.
+A program linked with `--enable-dllpath-section`, an option that nova-pkgs'
+[patch](https://github.com/Novavero-AI/nova-pkgs/blob/main/pkgs/by-name/bi/binutils-native-x86_64/dllpath.patch)
+adds to GNU ld 2.46. A file linked without the section has no slots. `--list`
+shows its imports with `none` for the slot, and `--replace` and `--revert`
+refuse it, exit 1 and write nothing.
 
 ## Usage
 
@@ -51,19 +54,12 @@ or `delayed`), whether it has a slot (`slot` or `none`), the name it was
 linked as, and the name it holds now, separated by tabs.
 
 `--replace NAME PATH`, repeatable, writes PATH into the slot of each import
-linked as NAME. PATH must be ASCII, since the loader reads an import name in
-the process's code page, and absolute with a drive letter, end in NAME, fit
-the slot and stay within the loader's limit of 260 bytes with the
-terminating NUL. Its parts are separated by `/` or `\`, in any mix, and
-written with `\` only (`C:/nix/store/x/bin/hello.dll` is written as
-`C:\nix\store\x\bin\hello.dll`). dllpath refuses a path with a `.` or `..`
-part, a part that ends in a period or a space (Windows drops it), two
-separators in a row, or a separator at its end, and the `\\?\` prefix, which
-no path within the loader's limit needs. It refuses a relative path, and one
-rooted on the current drive (`\nix\store\...`): Windows resolves those
-against the current directory or drive of the process, not the directory of
-the program, so the DLL a program loaded would depend on where it was started
-from.
+linked as NAME. PATH is ASCII and absolute with a drive letter, ends in NAME,
+and with its terminating NUL fits the slot and the loader's limit of 260 bytes.
+Its parts are separated by `/` or `\` and written with `\`:
+`C:/nix/store/x/bin/hello.dll` is written as `C:\nix\store\x\bin\hello.dll`.
+[What dllpath checks](docs/reference/dllpath-section.md#what-dllpath-checks)
+lists every rule a path keeps to.
 
 `--revert NAME`, repeatable, writes back the name the import was linked
 with, in the linker's spelling, undoing any path. Once every import is
@@ -74,7 +70,8 @@ reverted, the file is byte for byte what the linker wrote. `--replace` and
 > dllpath --revert hello.dll hello.exe
 ```
 
-`--` ends the options, so a FILE may be named like one.
+`--` ends the options, so a FILE may be named like one. dllpath exits 0 on
+success, 1 on an error and 2 on a usage error.
 
 dllpath refuses the whole file, changing nothing, if any `--replace` or
 `--revert` cannot be done, refuses a signed file (sign after dllpath), and
@@ -89,14 +86,12 @@ section and what dllpath checks before it writes.
 
 ## Building
 
-`make`, `make check` and `make install PREFIX=...` with any C99 compiler.
-A mingw-w64 compiler, recognised by its target, builds `dllpath.exe`, which
-starts at `wmain`, as MinGW calls it with `-municode`; `EXEEXT` and
+`make`, `make check` and `make install PREFIX=...`, with GNU make and GCC or
+clang. A mingw-w64 compiler, recognised by its target, builds `dllpath.exe`,
+which starts at `wmain`, as MinGW calls it with `-municode`; `EXEEXT` and
 `UNICODE_FLAGS` replace the extension and that flag for another toolchain.
 `make check` builds and runs the program and its tests. `make fuzz` builds a
 libFuzzer target with clang.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) lists the checks a change passes.
 
 ## Credits
 
@@ -105,6 +100,13 @@ Joachim Schiele: the idea of having the linker reserve room for each DLL name,
 the section format dllpath's extends, and the GNU ld change the linker side is
 ported from ([nixcloud/binutils-gdb](https://github.com/nixcloud/binutils-gdb/tree/ld-fixpath),
 branch `ld-fixpath`). Joachim maintains dllpath.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+Planned work is on the [Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
+Report security issues privately, as [SECURITY.md](SECURITY.md) says, not in a
+public issue.
 
 ## License
 
