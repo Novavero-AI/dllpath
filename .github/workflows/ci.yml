@@ -159,7 +159,7 @@ jobs:
     timeout-minutes: 10
     env:
       # How long each run fuzzes the parser, which catches a regression a
-      # change brings in; longer runs are for a dedicated session.
+      # change brings in; the nightly Fuzz workflow runs longer.
       FUZZ_SECONDS: "60"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
