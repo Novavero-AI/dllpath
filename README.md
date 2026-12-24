@@ -32,7 +32,7 @@ linked, and dllpath fills it in afterwards.
 ## What it needs
 
 A program linked with `--enable-dllpath-section`, an option that nova-pkgs'
-[patch](https://github.com/Novavero-AI/nova-pkgs/blob/main/pkgs/by-name/bi/binutils-native-x86_64/dllpath.patch)
+[patch](https://github.com/Novavero-AI/nova-pkgs/blob/main/pkgs/ladder/binutils-native-x86_64/dllpath.patch)
 adds to GNU ld 2.46. A file linked without the section has no slots. `--list`
 shows its imports with `none` for the slot, and `--replace` and `--revert`
 refuse it, exit 1 and write nothing.
