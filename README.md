@@ -37,6 +37,13 @@ adds to GNU ld 2.46. A file linked without the section has no slots. `--list`
 shows its imports with `none` for the slot, and `--replace` and `--revert`
 refuse it, exit 1 and write nothing.
 
+On Windows, [nova-nix](https://github.com/Novavero-AI/nova-nix) builds dllpath
+from nova-pkgs, as `.\result\bin\dllpath.exe`:
+
+```console
+> nova-nix build '<nova-pkgs>' -A dllpath
+```
+
 ## Usage
 
 ```console
