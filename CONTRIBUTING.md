@@ -69,8 +69,8 @@ $ make fuzz
 $ ./fuzz_parse -max_total_time=60 -timeout=25 fuzz/corpus
 ```
 
-On Windows, CI builds and tests with the MinGW-w64 GCC of MSYS2's MINGW64
-environment, which links against `msvcrt`.
+On Windows, CI builds and tests with the MinGW-w64 GCC of MSYS2's UCRT64
+environment, which links against the UCRT.
 
 CI runs all of these, and also actionlint on the workflows and CodeQL. A
 nightly run fuzzes the parser for thirty minutes from the corpus earlier runs
